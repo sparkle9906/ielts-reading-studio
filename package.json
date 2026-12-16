@@ -1,0 +1,16 @@
+{
+  "name": "ielts-reading-studio",
+  "private": true,
+  "description": "IELTS Reading Studio monorepo helper scripts for web and sync server",
+  "scripts": {
+    "dev:web": "npm --prefix web run dev",
+    "dev:server": "npm --prefix server start",
+    "test:web": "npm --prefix web test",
+    "test:server": "npm --prefix server test",
+    "test": "npm run test:web && npm run test:server",
+    "lint": "npm --prefix web run lint",
+    "typecheck": "npm --prefix web run build && npm --prefix server run typecheck",
+    "check": "npm run lint && npm test && npm run typecheck",
+    "build": "npm --prefix web run build"
+  }
+}

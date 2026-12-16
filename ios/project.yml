@@ -1,0 +1,75 @@
+name: IELTSReading
+options:
+  bundleIdPrefix: com.brian
+  deploymentTarget:
+    iOS: "18.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    DEVELOPMENT_TEAM: C3XZQBK44A
+    CODE_SIGN_STYLE: Automatic
+    TARGETED_DEVICE_FAMILY: "1,2"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+
+targets:
+  IELTSReading:
+    type: application
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: IELTSReading
+        excludes:
+          - "**/*.md"
+      - path: Resources/audio-manifest.json
+        buildPhase: resources
+      - path: Resources/audio
+        type: folder
+        buildPhase: resources
+    info:
+      path: IELTSReading/Info.plist
+      properties:
+        CFBundleDisplayName: 雅思阅读
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UILaunchScreen:
+          UIColorName: LaunchBackground
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: IELTS Reading Backup JSON
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - public.json
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.brian.ieltsreading
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        INFOPLIST_KEY_CFBundleDisplayName: 雅思阅读
+        GENERATE_INFOPLIST_FILE: NO
+
+  IELTSReadingTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: IELTSReadingTests
+    dependencies:
+      - target: IELTSReading
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.brian.ieltsreading.tests
+        GENERATE_INFOPLIST_FILE: YES

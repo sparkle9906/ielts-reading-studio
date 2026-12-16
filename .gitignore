@@ -1,0 +1,31 @@
+# macOS & Editors
+.DS_Store
+*.sw?
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# Secrets & Local Env
+.env
+.env.*
+*.local
+
+# Node / Web / Server
+node_modules/
+dist/
+dist-ssr/
+*.tsbuildinfo
+coverage/
+logs/
+*.log
+server/data/
+
+# Xcode / iOS Build Artifacts
+ios/.build-device/
+ios/.build-sim/
+ios/DerivedData/
+*.xcuserstate
+**/xcuserdata/
+
+# Local UI Exploration Scratch
+.oil-ui/
