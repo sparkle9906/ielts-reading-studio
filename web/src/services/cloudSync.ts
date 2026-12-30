@@ -1,6 +1,7 @@
+import type { AILogEntry } from "../core/aiShared.ts";
 import { mergeDoc } from "../core/merge.ts";
 import { parseDoc } from "../core/parse.ts";
-import type { Doc, Passage, Settings } from "../types/domain.ts";
+import type { AIRouteMode, Doc, Passage, Settings } from "../types/domain.ts";
 import type { GenerateOptions } from "./aiClient.ts";
 
 export const CLOUD_CONFIG_KEY = "ielts-reading-cloud";
@@ -64,14 +65,23 @@ function apiUrl(endpoint: string, path: string): string {
   return `${base}${path}`;
 }
 
+function authHeaders(token: string, hasJsonBody = false): Record<string, string> {
+  return {
+    ...(hasJsonBody ? { "Content-Type": "application/json" } : {}),
+    Authorization: `Bearer ${token.trim()}`,
+  };
+}
+
+function assertAuthorized(status: number): void {
+  if (status === 401) throw new Error("同步密钥 (SYNC_TOKEN) 不正确");
+}
+
 async function fetchRemote(endpoint: string, token: string): Promise<RemoteSyncPayload> {
   const res = await fetch(apiUrl(endpoint, "/api/sync"), {
     method: "GET",
-    headers: {
-      Authorization: `Bearer ${token.trim()}`,
-    },
+    headers: authHeaders(token),
   });
-  if (res.status === 401) throw new Error("同步密钥 (SYNC_TOKEN) 不正确");
+  assertAuthorized(res.status);
   if (!res.ok) throw new Error(`拉取云端失败 (${res.status})`);
   return (await res.json()) as RemoteSyncPayload;
 }
@@ -85,13 +95,10 @@ async function pushRemote(
 ): Promise<{ status: number; payload: RemoteSyncPayload }> {
   const res = await fetch(apiUrl(endpoint, "/api/sync"), {
     method: "PUT",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${token.trim()}`,
-    },
+    headers: authHeaders(token, true),
     body: JSON.stringify({ baseRevision, doc, force }),
   });
-  if (res.status === 401) throw new Error("同步密钥 (SYNC_TOKEN) 不正确");
+  assertAuthorized(res.status);
   if (res.status !== 200 && res.status !== 409) {
     throw new Error(`上传云端失败 (${res.status})`);
   }
@@ -196,6 +203,35 @@ export function isCloudReady(config: CloudSyncConfig): boolean {
   return config.enabled && Boolean(config.endpoint.trim()) && Boolean(config.token.trim());
 }
 
+export type ResolvedAIRoute = {
+  viaCloud: boolean;
+  mode: AIRouteMode;
+  cloudReady: boolean;
+  blockedReason?: string;
+};
+
+export function resolveAIRoute(
+  config: CloudSyncConfig,
+  settings?: Pick<Settings, "aiRoute">,
+): ResolvedAIRoute {
+  const mode: AIRouteMode = settings?.aiRoute ?? "auto";
+  const cloudReady = isCloudReady(config);
+  if (mode === "direct") {
+    return { viaCloud: false, mode, cloudReady };
+  }
+  if (mode === "cloud") {
+    return cloudReady
+      ? { viaCloud: true, mode, cloudReady }
+      : {
+          viaCloud: true,
+          mode,
+          cloudReady: false,
+          blockedReason: "已设为经云端转发 AI 请求，请先开启云端同步并填写服务器地址与 SYNC_TOKEN",
+        };
+  }
+  return { viaCloud: cloudReady, mode, cloudReady };
+}
+
 function aiSettingsPayload(settings?: Partial<Settings>): Partial<Settings> | undefined {
   if (!settings) return undefined;
   return {
@@ -216,14 +252,11 @@ async function cloudAiFetch<T>(
     throw new Error("云端同步未开启或配置不完整");
   }
   const headers = new Headers(init.headers);
-  headers.set("Authorization", `Bearer ${config.token.trim()}`);
-  if (init.body && !headers.has("Content-Type")) {
-    headers.set("Content-Type", "application/json");
+  for (const [key, value] of Object.entries(authHeaders(config.token, Boolean(init.body) && !headers.has("Content-Type")))) {
+    if (!headers.has(key)) headers.set(key, value);
   }
   const res = await fetch(apiUrl(config.endpoint, path), { ...init, headers });
-  if (res.status === 401) {
-    throw new Error("同步密钥 (SYNC_TOKEN) 不正确");
-  }
+  assertAuthorized(res.status);
   const text = await res.text();
   let parsed: Record<string, unknown> = {};
   if (text.trim()) {
@@ -300,4 +333,11 @@ export async function cancelCloudGenerate(
     { method: "POST" },
   );
   return data.job;
+}
+
+export async function fetchCloudAILogs(config: CloudSyncConfig): Promise<AILogEntry[]> {
+  const data = await cloudAiFetch<{ logs?: AILogEntry[] }>(config, "/api/ai/logs", {
+    method: "GET",
+  });
+  return Array.isArray(data.logs) ? data.logs : [];
 }

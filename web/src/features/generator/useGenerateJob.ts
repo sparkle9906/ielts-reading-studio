@@ -4,6 +4,7 @@ import {
   cancelCloudGenerate,
   getCloudGenerateJob,
   isCloudReady,
+  resolveAIRoute,
   startCloudGenerate,
   type CloudGenerateJob,
   type CloudSyncConfig,
@@ -67,39 +68,68 @@ export function useGenerateJob({
     }
   }, []);
 
-  const applyCloudResult = useCallback((remote: CloudGenerateJob) => {
-    if (remote.status === "done" && remote.passage) {
-      cloudJobIdRef.current = null;
-      dispatchRef.current({ type: "keepGenerated", passage: remote.passage });
-      void onSyncNowRef.current().catch(() => {});
-      setJob((prev) => ({
-        status: "done",
-        seconds: prev.seconds,
-        errorMsg: "",
-        draft: remote.passage ?? null,
-      }));
-      onToastRef.current("新文章已生成并加入题库", "success");
-      return true;
-    }
-    if (remote.status === "error") {
-      cloudJobIdRef.current = null;
-      const msg = remote.error || "生成失败";
-      setJob((prev) => ({
-        status: "error",
-        seconds: prev.seconds,
-        errorMsg: msg,
-        draft: null,
-      }));
-      onToastRef.current(msg, "error");
-      return true;
-    }
-    if (remote.status === "cancelled") {
-      cloudJobIdRef.current = null;
-      setJob(INITIAL_JOB);
-      return true;
-    }
-    return false;
+  const failJob = useCallback((msg: string, resetSeconds = false) => {
+    setJob((prev) => ({
+      status: "error",
+      seconds: resetSeconds ? 0 : prev.seconds,
+      errorMsg: msg,
+      draft: null,
+    }));
+    onToastRef.current(msg, "error");
   }, []);
+
+  const applyCloudResult = useCallback(
+    (remote: CloudGenerateJob) => {
+      if (remote.status === "done" && remote.passage) {
+        cloudJobIdRef.current = null;
+        dispatchRef.current({ type: "keepGenerated", passage: remote.passage });
+        void onSyncNowRef.current().catch(() => {});
+        setJob((prev) => ({
+          status: "done",
+          seconds: prev.seconds,
+          errorMsg: "",
+          draft: remote.passage ?? null,
+        }));
+        onToastRef.current("新文章已生成并加入题库", "success");
+        return true;
+      }
+      if (remote.status === "error") {
+        cloudJobIdRef.current = null;
+        failJob(remote.error || "生成失败");
+        return true;
+      }
+      if (remote.status === "cancelled") {
+        cloudJobIdRef.current = null;
+        setJob(INITIAL_JOB);
+        return true;
+      }
+      return false;
+    },
+    [failJob],
+  );
+
+  const pollOnce = useCallback(
+    async (jobId: string, token: number): Promise<"continue" | "stop" | "retry"> => {
+      const cfg = cloudConfigRef.current;
+      if (!isCloudReady(cfg)) {
+        stopCloudPolling();
+        return "stop";
+      }
+      try {
+        const remote = await getCloudGenerateJob(cfg, jobId);
+        if (pollGenRef.current !== token) return "stop";
+        if (!remote) {
+          cloudJobIdRef.current = null;
+          setJob(INITIAL_JOB);
+          return "stop";
+        }
+        return applyCloudResult(remote) ? "stop" : "continue";
+      } catch {
+        return pollGenRef.current !== token ? "stop" : "retry";
+      }
+    },
+    [applyCloudResult, stopCloudPolling],
+  );
 
   const beginPollingJob = useCallback(
     (jobId: string, createdAt: number) => {
@@ -114,34 +144,15 @@ export function useGenerateJob({
         if (pollGenRef.current !== token) return;
         pollTimerRef.current = window.setTimeout(async () => {
           if (pollGenRef.current !== token) return;
-          const cfg = cloudConfigRef.current;
-          if (!isCloudReady(cfg)) {
-            stopCloudPolling();
-            return;
-          }
-          try {
-            const remote = await getCloudGenerateJob(cfg, jobId);
-            if (pollGenRef.current !== token) return;
+          const outcome = await pollOnce(jobId, token);
+          if (outcome === "stop" || pollGenRef.current !== token) return;
+          if (outcome === "continue") {
             failures = 0;
-            if (!remote) {
-              cloudJobIdRef.current = null;
-              setJob(INITIAL_JOB);
-              return;
-            }
-            if (applyCloudResult(remote)) return;
-          } catch (err) {
-            if (pollGenRef.current !== token) return;
+          } else {
             failures += 1;
             if (failures >= MAX_POLL_FAILURES) {
               cloudJobIdRef.current = null;
-              const msg = err instanceof Error ? err.message : "查询云端生成状态失败";
-              setJob((prev) => ({
-                status: "error",
-                seconds: prev.seconds,
-                errorMsg: msg,
-                draft: null,
-              }));
-              onToastRef.current(msg, "error");
+              failJob("查询云端生成状态失败");
               return;
             }
           }
@@ -151,7 +162,7 @@ export function useGenerateJob({
 
       scheduleNext();
     },
-    [applyCloudResult, stopCloudPolling],
+    [failJob, pollOnce, stopCloudPolling],
   );
 
   // Clean up polling on unmount
@@ -162,10 +173,11 @@ export function useGenerateJob({
     };
   }, [stopCloudPolling]);
 
-  // Resume running cloud generation job when cloud sync becomes ready
-  const cloudReady = isCloudReady(cloudConfig);
+  // Resume running cloud generation job when cloud routing is active and ready
+  const routeState = resolveAIRoute(cloudConfig, settings);
+  const canPollCloud = routeState.viaCloud && routeState.cloudReady;
   useEffect(() => {
-    if (!cloudReady) {
+    if (!canPollCloud) {
       if (cloudJobIdRef.current) {
         stopCloudPolling();
         cloudJobIdRef.current = null;
@@ -192,7 +204,7 @@ export function useGenerateJob({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [cloudReady, cloudConfig.endpoint, beginPollingJob, stopCloudPolling]);
+  }, [canPollCloud, cloudConfig.endpoint, beginPollingJob, stopCloudPolling]);
 
   useEffect(() => {
     if (job.status !== "running") return;
@@ -202,29 +214,29 @@ export function useGenerateJob({
     return () => window.clearInterval(timer);
   }, [job.status]);
 
-  const start = useCallback(
+  const startCloudJob = useCallback(
     (options: GenerateOptions) => {
-      if (isCloudReady(cloudConfig)) {
-        abortRef.current?.abort();
-        stopCloudPolling();
-        const token = pollGenRef.current;
-        setJob({ status: "running", seconds: 0, errorMsg: "", draft: null });
+      abortRef.current?.abort();
+      stopCloudPolling();
+      const token = pollGenRef.current;
+      setJob({ status: "running", seconds: 0, errorMsg: "", draft: null });
 
-        void startCloudGenerate(cloudConfig, options, settings)
-          .then((remote) => {
-            if (pollGenRef.current !== token) return;
-            if (applyCloudResult(remote)) return;
-            beginPollingJob(remote.id, remote.createdAt);
-          })
-          .catch((err: unknown) => {
-            if (pollGenRef.current !== token) return;
-            const msg = err instanceof Error ? err.message : "提交云端出题失败";
-            setJob({ status: "error", seconds: 0, errorMsg: msg, draft: null });
-            onToast(msg, "error");
-          });
-        return;
-      }
+      void startCloudGenerate(cloudConfig, options, settings)
+        .then((remote) => {
+          if (pollGenRef.current !== token) return;
+          if (applyCloudResult(remote)) return;
+          beginPollingJob(remote.id, remote.createdAt);
+        })
+        .catch((err: unknown) => {
+          if (pollGenRef.current !== token) return;
+          failJob(err instanceof Error ? err.message : "提交云端出题失败", true);
+        });
+    },
+    [cloudConfig, settings, stopCloudPolling, applyCloudResult, beginPollingJob, failJob],
+  );
 
+  const startDirectJob = useCallback(
+    (options: GenerateOptions) => {
       if (!settings.apiKey.trim()) {
         setJob({
           status: "error",
@@ -238,7 +250,6 @@ export function useGenerateJob({
       abortRef.current?.abort();
       const ctrl = new AbortController();
       abortRef.current = ctrl;
-
       setJob({ status: "running", seconds: 0, errorMsg: "", draft: null });
 
       void generatePassage(settings, options, ctrl.signal)
@@ -255,17 +266,23 @@ export function useGenerateJob({
         })
         .catch((err: unknown) => {
           if (ctrl.signal.aborted) return;
-          const msg = err instanceof Error ? err.message : "生成失败";
-          setJob((prev) => ({
-            status: "error",
-            seconds: prev.seconds,
-            errorMsg: msg,
-            draft: null,
-          }));
-          onToast(msg, "error");
+          failJob(err instanceof Error ? err.message : "生成失败");
         });
     },
-    [settings, cloudConfig, dispatch, onToast, stopCloudPolling, applyCloudResult, beginPollingJob],
+    [settings, dispatch, onToast, failJob],
+  );
+
+  const start = useCallback(
+    (options: GenerateOptions) => {
+      const route = resolveAIRoute(cloudConfig, settings);
+      if (route.blockedReason) {
+        failJob(route.blockedReason, true);
+        return;
+      }
+      if (route.viaCloud) startCloudJob(options);
+      else startDirectJob(options);
+    },
+    [cloudConfig, settings, failJob, startCloudJob, startDirectJob],
   );
 
   const cancel = useCallback(() => {

@@ -125,18 +125,7 @@ export class GenerateJobManager {
       if (controller.signal.aborted) {
         return;
       }
-      const snapshot = await this.store.mutateState((cur) => {
-        const nextDeleted = { ...cur.doc.deletedPassages };
-        delete nextDeleted[passage.id];
-        return {
-          ...cur,
-          doc: {
-            ...cur.doc,
-            passages: [passage, ...cur.doc.passages.filter((p) => p.id !== passage.id)],
-            deletedPassages: nextDeleted,
-          },
-        };
-      });
+      const snapshot = await this.store.upsertPassage(passage);
       const job = this.jobs.get(id);
       if (job && job.status === "running") {
         const now = Date.now();

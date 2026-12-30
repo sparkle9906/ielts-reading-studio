@@ -1,8 +1,9 @@
 import { inferProviderFromBase } from "../core/parse.ts";
 import { PROVIDER_PRESETS } from "../services/aiClient.ts";
 import { grade } from "../core/grade.ts";
-import { reviewCard, type VocabRating } from "../core/srs.ts";
+import { emptySrsState, reviewCard, type VocabRating } from "../core/srs.ts";
 import type {
+  ActiveAttempt,
   AIProvider,
   AIProviderProfile,
   AttemptRecord,
@@ -71,6 +72,90 @@ export function seed(
   return changed ? { ...doc, progress } : doc;
 }
 
+function createActiveAttempt(): ActiveAttempt {
+  return {
+    answers: {},
+    flags: [],
+    elapsedSec: 0,
+    startedAt: new Date().toISOString(),
+  };
+}
+
+function applySwitchAIProvider(doc: Doc, next: AIProvider): Doc {
+  const current = doc.settings.aiProvider ?? inferProviderFromBase(doc.settings.apiBase);
+  if (next === current) return doc;
+  const preset = next === "custom" ? undefined : PROVIDER_PRESETS[next];
+  const profile = doc.settings.providerProfiles?.[next] ?? {
+    apiBase: preset?.apiBase ?? "",
+    model: preset?.models[0] ?? "",
+    apiKey: "",
+    apiMode: preset?.apiMode ?? "auto",
+    reasoningEffort: "auto",
+  };
+  return {
+    ...doc,
+    settings: {
+      ...doc.settings,
+      ...profile,
+      aiProvider: next,
+      providerProfiles: {
+        ...doc.settings.providerProfiles,
+        [current]: aiProfile(doc.settings),
+        [next]: profile,
+      },
+    },
+    settingsUpdatedAt: Date.now(),
+  };
+}
+
+function applyUpdateSettings(doc: Doc, rawPatch: Partial<Settings>): Doc {
+  const { bot, providerProfiles, ...patch } = rawPatch;
+  const settings = {
+    ...doc.settings,
+    ...patch,
+    providerProfiles: providerProfiles
+      ? { ...doc.settings.providerProfiles, ...providerProfiles }
+      : doc.settings.providerProfiles,
+    bot: bot ? { ...doc.settings.bot, ...bot } : doc.settings.bot,
+  };
+  const { apiBase, apiKey, model, apiMode, reasoningEffort } = patch;
+  if ([apiBase, apiKey, model, apiMode, reasoningEffort].some((value) => value !== undefined)) {
+    const active = settings.aiProvider ?? inferProviderFromBase(doc.settings.apiBase);
+    settings.aiProvider = active;
+    settings.providerProfiles = { ...settings.providerProfiles, [active]: aiProfile(settings) };
+  }
+  return { ...doc, settings, settingsUpdatedAt: Date.now() };
+}
+
+function applyCompleteAttempt(
+  doc: Doc,
+  action: Extract<Action, { type: "completeAttempt" }>,
+): Doc {
+  const current = ensureEntry(doc.progress, action.id);
+  const result = grade(action.passage, action.answers);
+  const nowIso = new Date().toISOString();
+  const record: AttemptRecord = {
+    id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    completedAt: nowIso,
+    answers: action.answers,
+    elapsedSec: action.elapsedSec,
+    correct: result.correct,
+    total: result.total,
+    errorTags: {},
+  };
+  return {
+    ...doc,
+    progress: {
+      ...doc.progress,
+      [action.id]: {
+        active: null,
+        activeClearedAt: nowIso,
+        attempts: [...current.attempts, record],
+      },
+    },
+  };
+}
+
 export function reduce(doc: Doc, action: Action): Doc {
   switch (action.type) {
     case "startAttempt": {
@@ -82,12 +167,7 @@ export function reduce(doc: Doc, action: Action): Doc {
           ...doc.progress,
           [action.id]: {
             ...current,
-            active: {
-              answers: {},
-              flags: [],
-              elapsedSec: 0,
-              startedAt: new Date().toISOString(),
-            },
+            active: createActiveAttempt(),
           },
         },
       };
@@ -129,31 +209,8 @@ export function reduce(doc: Doc, action: Action): Doc {
       };
     }
 
-    case "completeAttempt": {
-      const current = ensureEntry(doc.progress, action.id);
-      const result = grade(action.passage, action.answers);
-      const nowIso = new Date().toISOString();
-      const record: AttemptRecord = {
-        id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        completedAt: nowIso,
-        answers: action.answers,
-        elapsedSec: action.elapsedSec,
-        correct: result.correct,
-        total: result.total,
-        errorTags: {},
-      };
-      return {
-        ...doc,
-        progress: {
-          ...doc.progress,
-          [action.id]: {
-            active: null,
-            activeClearedAt: nowIso,
-            attempts: [...current.attempts, record],
-          },
-        },
-      };
-    }
+    case "completeAttempt":
+      return applyCompleteAttempt(doc, action);
 
     case "setErrorTag": {
       const current = doc.progress[action.passageId];
@@ -216,14 +273,7 @@ export function reduce(doc: Doc, action: Action): Doc {
     case "toggleStarVocab": {
       const key = action.word.trim().toLowerCase();
       if (!key) return doc;
-      const prev = doc.vocabSrs[key] ?? {
-        level: 0 as const,
-        correctStreak: 0,
-        misses: 0,
-        nextDueAt: 0,
-        lastReviewedAt: 0,
-        starred: false,
-      };
+      const prev = doc.vocabSrs[key] ?? emptySrsState();
       return {
         ...doc,
         vocabSrs: {
@@ -267,12 +317,7 @@ export function reduce(doc: Doc, action: Action): Doc {
           ...doc.progress,
           [action.passage.id]: {
             ...current,
-            active: current.active ?? {
-              answers: {},
-              flags: [],
-              elapsedSec: 0,
-              startedAt: new Date().toISOString(),
-            },
+            active: current.active ?? createActiveAttempt(),
           },
         },
       };
@@ -293,52 +338,11 @@ export function reduce(doc: Doc, action: Action): Doc {
       };
     }
 
-    case "switchAIProvider": {
-      const current = doc.settings.aiProvider ?? inferProviderFromBase(doc.settings.apiBase);
-      const next = action.provider;
-      if (next === current) return doc;
-      const preset = next === "custom" ? undefined : PROVIDER_PRESETS[next];
-      const profile = doc.settings.providerProfiles?.[next] ?? {
-        apiBase: preset?.apiBase ?? "",
-        model: preset?.models[0] ?? "",
-        apiKey: "",
-        apiMode: preset?.apiMode ?? "auto",
-        reasoningEffort: "auto",
-      };
-      return {
-        ...doc,
-        settings: {
-          ...doc.settings,
-          ...profile,
-          aiProvider: next,
-          providerProfiles: {
-            ...doc.settings.providerProfiles,
-            [current]: aiProfile(doc.settings),
-            [next]: profile,
-          },
-        },
-        settingsUpdatedAt: Date.now(),
-      };
-    }
+    case "switchAIProvider":
+      return applySwitchAIProvider(doc, action.provider);
 
-    case "updateSettings": {
-      const { bot, providerProfiles, ...patch } = action.patch;
-      const settings = {
-        ...doc.settings,
-        ...patch,
-        providerProfiles: providerProfiles
-          ? { ...doc.settings.providerProfiles, ...providerProfiles }
-          : doc.settings.providerProfiles,
-        bot: bot ? { ...doc.settings.bot, ...bot } : doc.settings.bot,
-      };
-      const { apiBase, apiKey, model, apiMode, reasoningEffort } = patch;
-      if ([apiBase, apiKey, model, apiMode, reasoningEffort].some((value) => value !== undefined)) {
-        const active = settings.aiProvider ?? inferProviderFromBase(doc.settings.apiBase);
-        settings.aiProvider = active;
-        settings.providerProfiles = { ...settings.providerProfiles, [active]: aiProfile(settings) };
-      }
-      return { ...doc, settings, settingsUpdatedAt: Date.now() };
-    }
+    case "updateSettings":
+      return applyUpdateSettings(doc, action.patch);
 
     case "replaceDoc": {
       return action.doc;

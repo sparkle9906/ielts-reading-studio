@@ -19,10 +19,6 @@ export function passageShort(difficulty: Difficulty): string {
   return "P3";
 }
 
-export function monthLabel(date: string): string {
-  return `${date.slice(0, 4)}.${date.slice(5, 7)}`;
-}
-
 export function formatPercent(correct: number, total: number): number {
   if (total <= 0) return 0;
   return Math.round((correct / total) * 100);

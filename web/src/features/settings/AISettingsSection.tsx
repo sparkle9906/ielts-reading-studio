@@ -5,21 +5,32 @@ import { SelectMenu, type SelectOption } from "../../components/SelectMenu.tsx";
 import {
   detectProvider,
   fetchAvailableModels,
+  getLocalAILogs,
   PROVIDER_PRESETS,
   sanitizeApiKey,
+  subscribeLocalAILogs,
   testConnection,
+  type AILogEntry,
   type AIProvider,
 } from "../../services/aiClient.ts";
-import { fetchCloudModels, isCloudReady, testCloudAI, type CloudSyncConfig } from "../../services/cloudSync.ts";
+import {
+  fetchCloudAILogs,
+  fetchCloudModels,
+  resolveAIRoute,
+  testCloudAI,
+  type CloudSyncConfig,
+  type ResolvedAIRoute,
+} from "../../services/cloudSync.ts";
 import type { Action } from "../../store/reducer.ts";
-import type { ApiMode, ReasoningEffort, Settings } from "../../types/domain.ts";
+import type { AIRouteMode, ApiMode, ReasoningEffort, Settings } from "../../types/domain.ts";
 import styles from "../generator/ModalForm.module.css";
+import { AILogPanel } from "./AILogPanel.tsx";
 
-const PROVIDER_TABS: { id: AIProvider; label: string }[] = [
-  { id: "gemini", label: "Gemini" },
-  { id: "openai", label: "OpenAI" },
-  { id: "anthropic", label: "Anthropic" },
-  { id: "custom", label: "自定义" },
+const PROVIDER_TABS: { value: AIProvider; label: string }[] = [
+  { value: "gemini", label: "Gemini" },
+  { value: "openai", label: "OpenAI" },
+  { value: "anthropic", label: "Anthropic" },
+  { value: "custom", label: "自定义" },
 ];
 
 const API_MODE_TABS: { value: ApiMode; label: string }[] = [
@@ -36,6 +47,53 @@ const REASONING_EFFORT_TABS: { value: ReasoningEffort; label: string }[] = [
   { value: "high", label: "高" },
 ];
 
+const AI_ROUTE_TABS: { value: AIRouteMode; label: string }[] = [
+  { value: "auto", label: "自动" },
+  { value: "direct", label: "本地直连" },
+  { value: "cloud", label: "云端转发" },
+];
+
+function SegmentedTabs<T extends string>({
+  options,
+  value,
+  onChange,
+  role,
+  ariaLabel,
+  useTabRole = false,
+}: {
+  options: { value: T; label: string }[];
+  value: T;
+  onChange: (next: T) => void;
+  role?: string;
+  ariaLabel?: string;
+  useTabRole?: boolean;
+}) {
+  return (
+    <div className={styles.segmented} role={role} aria-label={ariaLabel}>
+      {options.map((tab) => {
+        const active = value === tab.value;
+        return (
+          <button
+            key={tab.value}
+            type="button"
+            role={useTabRole ? "tab" : undefined}
+            aria-selected={useTabRole ? active : undefined}
+            className={active ? `${styles.segmentBtn} ${styles.segmentBtnActive}` : styles.segmentBtn}
+            onClick={() => onChange(tab.value)}
+          >
+            {tab.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function routeStatusText(route: ResolvedAIRoute): string {
+  if (route.blockedReason) return "云端未配置就绪";
+  return route.viaCloud ? "当前：经云端转发" : "当前：本地直连";
+}
+
 export function AISettingsSection({
   open,
   settings,
@@ -51,6 +109,9 @@ export function AISettingsSection({
 }) {
   const { apiBase, apiKey } = settings;
   const provider = settings.aiProvider ?? detectProvider(apiBase);
+  const aiRouteMode: AIRouteMode = settings.aiRoute ?? "auto";
+  const resolvedRoute = resolveAIRoute(cloudConfig, settings);
+
   const [editingModelManually, setEditingModelManually] = useState(false);
   const [showKey, setShowKey] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -58,6 +119,15 @@ export function AISettingsSection({
   const [fetchedModels, setFetchedModels] = useState<string[]>([]);
   const [fetchingModels, setFetchingModels] = useState(false);
   const [modelsStatus, setModelsStatus] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const [showLogs, setShowLogs] = useState(false);
+  const [logSource, setLogSource] = useState<"local" | "cloud">(() =>
+    resolvedRoute.viaCloud && resolvedRoute.cloudReady ? "cloud" : "local",
+  );
+  const [localLogs, setLocalLogs] = useState<AILogEntry[]>(() => getLocalAILogs());
+  const [cloudLogs, setCloudLogs] = useState<AILogEntry[]>([]);
+  const [loadingCloudLogs, setLoadingCloudLogs] = useState(false);
+  const [cloudLogsError, setCloudLogsError] = useState<string | null>(null);
 
   const requestVersion = useRef(0);
   const modelRequest = useRef<AbortController | null>(null);
@@ -67,6 +137,7 @@ export function AISettingsSection({
     provider,
     apiBase,
     apiKey,
+    aiRouteMode,
     cloudConfig.enabled,
     cloudConfig.endpoint,
     cloudConfig.token,
@@ -89,6 +160,33 @@ export function AISettingsSection({
     [scope],
   );
 
+  useEffect(() => subscribeLocalAILogs(() => setLocalLogs(getLocalAILogs())), []);
+
+  async function refreshCloudLogs() {
+    if (!resolvedRoute.cloudReady) {
+      setCloudLogsError("云端同步未开启或未配置完整");
+      return;
+    }
+    setLoadingCloudLogs(true);
+    setCloudLogsError(null);
+    try {
+      setCloudLogs(await fetchCloudAILogs(cloudConfig));
+    } catch (err) {
+      setCloudLogsError(err instanceof Error ? err.message : "拉取云端日志失败");
+    } finally {
+      setLoadingCloudLogs(false);
+    }
+  }
+
+  function handleToggleLogs() {
+    const next = !showLogs;
+    setShowLogs(next);
+    if (!next) return;
+    const target = resolvedRoute.viaCloud && resolvedRoute.cloudReady ? "cloud" : "local";
+    setLogSource(target);
+    if (target === "cloud") void refreshCloudLogs();
+  }
+
   function handleSelectProvider(next: AIProvider) {
     if (provider === next) return;
     setEditingModelManually(false);
@@ -97,16 +195,18 @@ export function AISettingsSection({
   }
 
   async function handleTest() {
+    if (resolvedRoute.blockedReason) {
+      setTestResult({ ok: false, text: resolvedRoute.blockedReason });
+      return;
+    }
     const version = requestVersion.current;
     setTesting(true);
     setTestResult(null);
     try {
-      const viaCloud = isCloudReady(cloudConfig);
-      const reply = viaCloud
-        ? await testCloudAI(cloudConfig, settings)
-        : await testConnection(settings);
+      const viaCloud = resolvedRoute.viaCloud;
+      const reply = viaCloud ? await testCloudAI(cloudConfig, settings) : await testConnection(settings);
       if (version !== requestVersion.current) return;
-      setTestResult({ ok: true, text: `${viaCloud ? "云端正常" : "连接正常"}：${reply}` });
+      setTestResult({ ok: true, text: `${viaCloud ? "云端正常" : "直连正常"}：${reply}` });
     } catch (err) {
       if (version !== requestVersion.current) return;
       setTestResult({ ok: false, text: err instanceof Error ? err.message : "连接失败" });
@@ -116,13 +216,17 @@ export function AISettingsSection({
   }
 
   async function handleFetchModels() {
+    if (resolvedRoute.blockedReason) {
+      setModelsStatus({ ok: false, text: resolvedRoute.blockedReason });
+      return;
+    }
     modelRequest.current?.abort();
     const controller = new AbortController();
     modelRequest.current = controller;
     setFetchingModels(true);
     setModelsStatus(null);
     try {
-      const list = isCloudReady(cloudConfig)
+      const list = resolvedRoute.viaCloud
         ? await fetchCloudModels(cloudConfig, settings, controller.signal)
         : await fetchAvailableModels(settings, controller.signal);
       if (controller.signal.aborted) return;
@@ -160,20 +264,14 @@ export function AISettingsSection({
       <h3 className={styles.sectionTitle}>AI 接口</h3>
 
       <div className={styles.formGroup}>
-        <div className={styles.segmented} role="tablist" aria-label="AI 服务商">
-          {PROVIDER_TABS.map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={provider === tab.id}
-              className={provider === tab.id ? `${styles.segmentBtn} ${styles.segmentBtnActive}` : styles.segmentBtn}
-              onClick={() => handleSelectProvider(tab.id)}
-            >
-              {tab.label}
-            </button>
-          ))}
-        </div>
+        <SegmentedTabs
+          options={PROVIDER_TABS}
+          value={provider}
+          onChange={handleSelectProvider}
+          role="tablist"
+          ariaLabel="AI 服务商"
+          useTabRole
+        />
       </div>
 
       {provider === "custom" ? (
@@ -193,22 +291,11 @@ export function AISettingsSection({
 
           <div className={styles.formGroup}>
             <span className={styles.label}>协议</span>
-            <div className={styles.segmented}>
-              {API_MODE_TABS.map((tab) => (
-                <button
-                  key={tab.value}
-                  type="button"
-                  className={
-                    settings.apiMode === tab.value
-                      ? `${styles.segmentBtn} ${styles.segmentBtnActive}`
-                      : styles.segmentBtn
-                  }
-                  onClick={() => dispatch({ type: "updateSettings", patch: { apiMode: tab.value } })}
-                >
-                  {tab.label}
-                </button>
-              ))}
-            </div>
+            <SegmentedTabs
+              options={API_MODE_TABS}
+              value={settings.apiMode}
+              onChange={(apiMode) => dispatch({ type: "updateSettings", patch: { apiMode } })}
+            />
           </div>
         </>
       ) : null}
@@ -305,37 +392,60 @@ export function AISettingsSection({
 
       <div className={styles.formGroup}>
         <span className={styles.label}>思考等级</span>
-        <div className={styles.segmented}>
-          {REASONING_EFFORT_TABS.map((tab) => (
-            <button
-              key={tab.value}
-              type="button"
-              className={
-                settings.reasoningEffort === tab.value
-                  ? `${styles.segmentBtn} ${styles.segmentBtnActive}`
-                  : styles.segmentBtn
-              }
-              onClick={() => dispatch({ type: "updateSettings", patch: { reasoningEffort: tab.value } })}
-            >
-              {tab.label}
-            </button>
-          ))}
+        <SegmentedTabs
+          options={REASONING_EFFORT_TABS}
+          value={settings.reasoningEffort}
+          onChange={(reasoningEffort) => dispatch({ type: "updateSettings", patch: { reasoningEffort } })}
+        />
+      </div>
+
+      <div className={styles.formGroup}>
+        <div className={styles.rowBetween}>
+          <span className={styles.label}>请求方式</span>
+          <span className={resolvedRoute.blockedReason ? styles.statusErr : styles.hint}>
+            {routeStatusText(resolvedRoute)}
+          </span>
         </div>
+        <SegmentedTabs
+          options={AI_ROUTE_TABS}
+          value={aiRouteMode}
+          onChange={(aiRoute) => dispatch({ type: "updateSettings", patch: { aiRoute } })}
+          role="group"
+          ariaLabel="AI 请求方式"
+        />
       </div>
 
       <div className={styles.rowBetween}>
-        <button
-          type="button"
-          className={btnStyles.btnSecondary}
-          disabled={testing}
-          onClick={() => void handleTest()}
-        >
-          {testing ? "测试中…" : "测试连接"}
-        </button>
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <button
+            type="button"
+            className={btnStyles.btnSecondary}
+            disabled={testing}
+            onClick={() => void handleTest()}
+          >
+            {testing ? "测试中…" : "测试连接"}
+          </button>
+          <button type="button" className={styles.ghostLinkBtn} onClick={handleToggleLogs}>
+            {showLogs ? "收起日志" : `请求日志 (${localLogs.length})`}
+          </button>
+        </div>
         {testResult ? (
           <span className={testResult.ok ? styles.statusOk : styles.statusErr}>{testResult.text}</span>
         ) : null}
       </div>
+
+      {showLogs ? (
+        <AILogPanel
+          logSource={logSource}
+          localLogs={localLogs}
+          cloudLogs={cloudLogs}
+          loadingCloudLogs={loadingCloudLogs}
+          cloudLogsError={cloudLogsError}
+          onSelectSource={setLogSource}
+          onRefreshCloud={() => void refreshCloudLogs()}
+          onToast={onToast}
+        />
+      ) : null}
     </section>
   );
 }

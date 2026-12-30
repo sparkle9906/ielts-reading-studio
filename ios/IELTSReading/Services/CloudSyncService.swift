@@ -60,8 +60,25 @@ struct CloudGenerateJob: Codable {
     let revision: Int?
 }
 
-private struct CloudGenerateJobEnvelope: Codable {
+struct CloudGenerateJobEnvelope: Codable {
     let job: CloudGenerateJob?
+}
+
+struct AILogEntry: Identifiable, Hashable {
+    let id: String
+    let ts: String
+    let level: String
+    let event: String
+    let detailText: String
+
+    var isError: Bool { level == "error" }
+}
+
+struct ResolvedAIRoute {
+    let viaCloud: Bool
+    let mode: AIRouteMode
+    let cloudReady: Bool
+    let blockedReason: String?
 }
 
 enum CloudSyncService {
@@ -69,6 +86,26 @@ enum CloudSyncService {
         config.enabled
             && !config.endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !config.token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    static func resolveAIRoute(config: CloudSyncConfig, settings: Settings) -> ResolvedAIRoute {
+        let ready = isReady(config)
+        switch settings.aiRoute {
+        case .direct:
+            return ResolvedAIRoute(viaCloud: false, mode: .direct, cloudReady: ready, blockedReason: nil)
+        case .cloud:
+            if ready {
+                return ResolvedAIRoute(viaCloud: true, mode: .cloud, cloudReady: true, blockedReason: nil)
+            }
+            return ResolvedAIRoute(
+                viaCloud: true,
+                mode: .cloud,
+                cloudReady: false,
+                blockedReason: "已设为经云端转发 AI 请求，请先开启云端同步并填写服务器地址与 SYNC_TOKEN"
+            )
+        case .auto:
+            return ResolvedAIRoute(viaCloud: ready, mode: .auto, cloudReady: ready, blockedReason: nil)
+        }
     }
     private static func makeURL(endpoint: String, path: String) throws -> URL {
         var base = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -79,29 +116,60 @@ enum CloudSyncService {
         return url
     }
 
-    private static func fetchRemote(endpoint: String, token: String) async throws -> (revision: Int, doc: Doc) {
-        let url = try makeURL(endpoint: endpoint, path: "/api/sync")
+    private static func authorizedRequest(
+        endpoint: String,
+        token: String,
+        path: String,
+        method: String,
+        bodyObj: [String: Any]? = nil,
+        timeout: TimeInterval
+    ) throws -> URLRequest {
+        let url = try makeURL(endpoint: endpoint, path: path)
         var req = URLRequest(url: url)
-        req.httpMethod = "GET"
-        req.timeoutInterval = 20
+        req.httpMethod = method
+        req.timeoutInterval = timeout
         req.setValue("Bearer \(token.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
+        if let bodyObj {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: bodyObj)
+        }
+        return req
+    }
 
+    private static func sendAuthorizedRequest(_ req: URLRequest) async throws -> (data: Data, statusCode: Int) {
         let (data, response) = try await URLSession.shared.data(for: req)
         guard let http = response as? HTTPURLResponse else {
             throw CloudSyncError.serverError("无效的网络响应")
         }
         if http.statusCode == 401 { throw CloudSyncError.unauthorized }
-        guard (200..<300).contains(http.statusCode) else {
-            throw CloudSyncError.serverError("拉取云端失败 (\(http.statusCode))")
-        }
+        return (data, http.statusCode)
+    }
+
+    private static func decodeSyncEnvelope(_ data: Data) throws -> (revision: Int, doc: Doc) {
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let rev = (obj["revision"] as? NSNumber)?.intValue,
               let docObj = obj["doc"],
               let docData = try? JSONSerialization.data(withJSONObject: docObj) else {
             throw CloudSyncError.serverError("云端响应解析失败")
         }
-        let doc = try DocParser.parseDoc(from: docData)
-        return (rev, doc)
+        return (rev, try DocParser.parseDoc(from: docData))
+    }
+
+    private static func decodeRequiredJob(from data: Data) throws -> CloudGenerateJob {
+        let envelope = try JSONDecoder().decode(CloudGenerateJobEnvelope.self, from: data)
+        guard let job = envelope.job else {
+            throw CloudSyncError.serverError("云端未返回任务信息")
+        }
+        return job
+    }
+
+    private static func fetchRemote(endpoint: String, token: String) async throws -> (revision: Int, doc: Doc) {
+        let req = try authorizedRequest(endpoint: endpoint, token: token, path: "/api/sync", method: "GET", timeout: 20)
+        let (data, status) = try await sendAuthorizedRequest(req)
+        guard (200..<300).contains(status) else {
+            throw CloudSyncError.serverError("拉取云端失败 (\(status))")
+        }
+        return try decodeSyncEnvelope(data)
     }
 
     private static func pushRemote(
@@ -111,38 +179,16 @@ enum CloudSyncService {
         doc: Doc,
         force: Bool
     ) async throws -> (statusCode: Int, revision: Int, doc: Doc) {
-        let url = try makeURL(endpoint: endpoint, path: "/api/sync")
-        var req = URLRequest(url: url)
-        req.httpMethod = "PUT"
-        req.timeoutInterval = 25
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("Bearer \(token.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
-
         let docData = try JSONEncoder().encode(doc)
         let docObj = try JSONSerialization.jsonObject(with: docData)
-        let bodyObj: [String: Any] = [
-            "baseRevision": baseRevision,
-            "doc": docObj,
-            "force": force
-        ]
-        req.httpBody = try JSONSerialization.data(withJSONObject: bodyObj)
-
-        let (data, response) = try await URLSession.shared.data(for: req)
-        guard let http = response as? HTTPURLResponse else {
-            throw CloudSyncError.serverError("无效的网络响应")
+        let bodyObj: [String: Any] = ["baseRevision": baseRevision, "doc": docObj, "force": force]
+        let req = try authorizedRequest(endpoint: endpoint, token: token, path: "/api/sync", method: "PUT", bodyObj: bodyObj, timeout: 25)
+        let (data, status) = try await sendAuthorizedRequest(req)
+        guard status == 200 || status == 409 else {
+            throw CloudSyncError.serverError("上传云端失败 (\(status))")
         }
-        if http.statusCode == 401 { throw CloudSyncError.unauthorized }
-        guard http.statusCode == 200 || http.statusCode == 409 else {
-            throw CloudSyncError.serverError("上传云端失败 (\(http.statusCode))")
-        }
-        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let rev = (obj["revision"] as? NSNumber)?.intValue,
-              let remoteDocObj = obj["doc"],
-              let remoteDocData = try? JSONSerialization.data(withJSONObject: remoteDocObj) else {
-            throw CloudSyncError.serverError("云端响应解析失败")
-        }
-        let parsedDoc = try DocParser.parseDoc(from: remoteDocData)
-        return (http.statusCode, rev, parsedDoc)
+        let decoded = try decodeSyncEnvelope(data)
+        return (status, decoded.revision, decoded.doc)
     }
 
     static func testConnection(endpoint: String, token: String) async throws -> String {
@@ -235,29 +281,15 @@ enum CloudSyncService {
         timeout: TimeInterval
     ) async throws -> Data {
         guard isReady(config) else { throw CloudSyncError.missingConfig }
-        let trimmedToken = config.token.trimmingCharacters(in: .whitespacesAndNewlines)
-        let url = try makeURL(endpoint: config.endpoint, path: path)
-        var req = URLRequest(url: url)
-        req.httpMethod = method
-        req.timeoutInterval = timeout
-        req.setValue("Bearer \(trimmedToken)", forHTTPHeaderField: "Authorization")
-        if let bodyObj {
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try JSONSerialization.data(withJSONObject: bodyObj)
-        }
-
-        let (data, response) = try await URLSession.shared.data(for: req)
-        guard let http = response as? HTTPURLResponse else {
-            throw CloudSyncError.serverError("无效的网络响应")
-        }
-        if http.statusCode == 401 { throw CloudSyncError.unauthorized }
-        guard (200..<300).contains(http.statusCode) else {
+        let req = try authorizedRequest(endpoint: config.endpoint, token: config.token, path: path, method: method, bodyObj: bodyObj, timeout: timeout)
+        let (data, status) = try await sendAuthorizedRequest(req)
+        guard (200..<300).contains(status) else {
             if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let msg = obj["error"] as? String,
                !msg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 throw CloudSyncError.serverError(msg)
             }
-            throw CloudSyncError.serverError("云端请求失败 (\(http.statusCode))")
+            throw CloudSyncError.serverError("云端请求失败 (\(status))")
         }
         return data
     }
@@ -318,11 +350,7 @@ enum CloudSyncService {
             bodyObj: body,
             timeout: 20
         )
-        let envelope = try JSONDecoder().decode(CloudGenerateJobEnvelope.self, from: data)
-        guard let job = envelope.job else {
-            throw CloudSyncError.serverError("云端未返回任务信息")
-        }
-        return job
+        return try decodeRequiredJob(from: data)
     }
 
     static func getGenerateJob(config: CloudSyncConfig, jobId: String? = nil) async throws -> CloudGenerateJob? {
@@ -353,10 +381,40 @@ enum CloudSyncService {
             bodyObj: [:],
             timeout: 20
         )
-        let envelope = try JSONDecoder().decode(CloudGenerateJobEnvelope.self, from: data)
-        guard let job = envelope.job else {
-            throw CloudSyncError.serverError("云端未返回任务信息")
+        return try decodeRequiredJob(from: data)
+    }
+
+    static func fetchAILogs(config: CloudSyncConfig) async throws -> [AILogEntry] {
+        let data = try await aiRequestData(
+            config: config,
+            path: "/api/ai/logs",
+            method: "GET",
+            bodyObj: nil,
+            timeout: 15
+        )
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rawLogs = obj["logs"] as? [[String: Any]] else {
+            return []
         }
-        return job
+        return rawLogs.enumerated().map { idx, row in
+            let ts = (row["ts"] as? String) ?? ""
+            let level = (row["level"] as? String) ?? "info"
+            let event = (row["event"] as? String) ?? "unknown"
+            let detailObj = row["detail"] ?? [:]
+            let detailText: String = {
+                if let dData = try? JSONSerialization.data(withJSONObject: detailObj, options: [.sortedKeys]),
+                   let str = String(data: dData, encoding: .utf8) {
+                    return str
+                }
+                return "{}"
+            }()
+            return AILogEntry(
+                id: "\(ts)-\(event)-\(idx)",
+                ts: ts,
+                level: level,
+                event: event,
+                detailText: detailText
+            )
+        }
     }
 }

@@ -947,4 +947,83 @@ struct IELTSReadingTests {
         #expect(parsed.groups.first?.questions.first?.locateParagraph == "A")
         #expect(parsed.vocab.first?.glossZh == "空气动力学")
     }
+
+    @Test
+    func settingsAIRouteDefaultsAndDecodes() throws {
+        let legacyJSON = """
+        {
+            "fontSize": "md",
+            "accent": "uk",
+            "apiBase": "https://api.openai.com/v1",
+            "model": "gpt-5.4",
+            "apiKey": "",
+            "apiMode": "auto",
+            "reasoningEffort": "medium",
+            "bot": { "enabled": false, "pushTime": "09:00", "dailyTarget": 1 }
+        }
+        """
+        let legacyData = Data(legacyJSON.utf8)
+        let decodedLegacy = try JSONDecoder().decode(Settings.self, from: legacyData)
+        #expect(decodedLegacy.aiRoute == .auto)
+
+        let directDoc = try DocParser.parseDoc(from: Data(#"{"settings":{"aiRoute":"direct"}}"#.utf8))
+        #expect(directDoc.settings.aiRoute == .direct)
+
+        let invalidDoc = try DocParser.parseDoc(from: Data(#"{"settings":{"aiRoute":"unknown-mode"}}"#.utf8))
+        #expect(invalidDoc.settings.aiRoute == .auto)
+    }
+
+    @Test
+    func resolveAIRouteHandlesAutoDirectAndCloudModes() {
+        let ready = CloudSyncConfig(enabled: true, endpoint: "https://sync.example.com", token: "tok", lastRevision: nil, lastSyncedAt: nil)
+        let disabled = CloudSyncConfig(enabled: false, endpoint: "https://sync.example.com", token: "tok", lastRevision: nil, lastSyncedAt: nil)
+
+        var settings = Settings.default()
+
+        settings.aiRoute = .auto
+        #expect(CloudSyncService.resolveAIRoute(config: ready, settings: settings).viaCloud == true)
+        #expect(CloudSyncService.resolveAIRoute(config: disabled, settings: settings).viaCloud == false)
+        #expect(CloudSyncService.resolveAIRoute(config: disabled, settings: settings).blockedReason == nil)
+
+        settings.aiRoute = .direct
+        let directWithCloud = CloudSyncService.resolveAIRoute(config: ready, settings: settings)
+        #expect(directWithCloud.viaCloud == false)
+        #expect(directWithCloud.blockedReason == nil)
+
+        settings.aiRoute = .cloud
+        let cloudReady = CloudSyncService.resolveAIRoute(config: ready, settings: settings)
+        #expect(cloudReady.viaCloud == true)
+        #expect(cloudReady.blockedReason == nil)
+
+        let cloudBlocked = CloudSyncService.resolveAIRoute(config: disabled, settings: settings)
+        #expect(cloudBlocked.viaCloud == true)
+        #expect(cloudBlocked.blockedReason != nil)
+    }
+
+    @Test
+    func aiClientRecordsAndClearsDiagnosticLogs() async {
+        AIClient.clearLogs()
+        #expect(AIClient.getRecentLogs().isEmpty)
+
+        var settings = Settings.default()
+        settings.switchAIProvider(to: .custom)
+        var profile = settings.aiProfile
+        profile.apiBase = "https://api.example.com/v1"
+        profile.model = "gpt-5.4"
+        profile.apiKey = ""
+        settings.saveAIProfile(profile)
+
+        do {
+            _ = try await AIClient.testConnection(settings: settings)
+            Issue.record("Expected missingApiKey error")
+        } catch {
+            // Expected
+        }
+
+        let logs = AIClient.getRecentLogs()
+        #expect(logs.contains(where: { $0.event == "missing_api_key" && $0.isError }))
+
+        AIClient.clearLogs()
+        #expect(AIClient.getRecentLogs().isEmpty)
+    }
 }

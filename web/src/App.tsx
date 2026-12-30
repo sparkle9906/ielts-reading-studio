@@ -13,15 +13,16 @@ import { ToastList, type ToastItem } from "./components/Toast.tsx";
 import { AnalyticsPage } from "./features/analytics/AnalyticsPage.tsx";
 import { ExamPage } from "./features/exam/ExamPage.tsx";
 import { GenerateModal } from "./features/generator/GenerateModal.tsx";
-import { useGenerateJob } from "./features/generator/useGenerateJob.ts";
+import { useGenerateJob, type GenerateJobState } from "./features/generator/useGenerateJob.ts";
 import { LibraryPage } from "./features/library/LibraryPage.tsx";
 import { ParaphrasesPage } from "./features/paraphrases/ParaphrasesPage.tsx";
 import { ReviewPage } from "./features/review/ReviewPage.tsx";
 import { SettingsDrawer } from "./features/settings/SettingsDrawer.tsx";
 import { WordsPage } from "./features/vocab/WordsPage.tsx";
+import type { CloudSyncConfig } from "./services/cloudSync.ts";
 import { StoreProvider } from "./store/StoreContext.tsx";
 import { useStore } from "./store/useStore.ts";
-import type { QuestionKind } from "./types/domain.ts";
+import type { PassageProgress, QuestionKind } from "./types/domain.ts";
 import styles from "./App.module.css";
 
 type Route =
@@ -30,6 +31,13 @@ type Route =
   | { name: "paraphrases" }
   | { name: "analytics" }
   | { name: "passage"; id: string; mode?: "exam" | "review"; question?: number };
+
+const NAV_ITEMS = [
+  { name: "library", hash: "#/", label: "题库", Icon: BookOpenIcon },
+  { name: "words", hash: "#/words", label: "单词", Icon: CardsIcon },
+  { name: "paraphrases", hash: "#/paraphrases", label: "替换", Icon: ArrowLeftRightIcon },
+  { name: "analytics", hash: "#/analytics", label: "分析", Icon: BarChartIcon },
+] as const;
 
 function readRoute(): Route {
   const raw = location.hash || "#/";
@@ -43,8 +51,7 @@ function readRoute(): Route {
   if (pathPart === "#/paraphrases") return { name: "paraphrases" };
   if (pathPart === "#/analytics") return { name: "analytics" };
   if (pathPart.startsWith("#/p/")) {
-    const rest = pathPart.slice(4);
-    const parts = rest.split("/");
+    const parts = pathPart.slice(4).split("/");
     const id = decodeURIComponent(parts[0] ?? "");
     const sub = parts[1];
     const qVal = Number(params.get("q"));
@@ -57,6 +64,132 @@ function readRoute(): Route {
     };
   }
   return { name: "library" };
+}
+
+function resolvePassageMode(route: Route, entry?: PassageProgress): "exam" | "review" {
+  if (route.name === "passage" && route.mode) return route.mode;
+  if (entry?.active) return "exam";
+  if ((entry?.attempts.length ?? 0) > 0) return "review";
+  return "exam";
+}
+
+function SyncStatusButton({
+  cloudConfig,
+  cloudState,
+  onSyncNow,
+}: {
+  cloudConfig: CloudSyncConfig;
+  cloudState: { status: string; message?: string };
+  onSyncNow: () => void;
+}) {
+  if (!cloudConfig.enabled) return null;
+
+  let dotClass = "";
+  if (cloudState.status === "syncing") dotClass = styles.syncDotSyncing;
+  else if (cloudState.status === "error") dotClass = styles.syncDotErr;
+  else if (cloudState.status === "ok") dotClass = styles.syncDotOk;
+
+  let label = "云同步";
+  if (cloudState.status === "syncing") label = "同步中";
+  else if (cloudState.status === "error") label = "同步失败";
+  else if (cloudConfig.lastRevision != null) label = `r${cloudConfig.lastRevision}`;
+
+  const title =
+    cloudState.status === "error"
+      ? `${cloudState.message || "云同步失败"}（点击立即重试）`
+      : cloudState.message || "云端同步已开启（点击立即同步）";
+
+  return (
+    <button
+      type="button"
+      className={cloudState.status === "error" ? `${styles.syncPill} ${styles.syncPillErr}` : styles.syncPill}
+      title={title}
+      onClick={onSyncNow}
+    >
+      <span className={`${styles.syncDot} ${dotClass}`} aria-hidden="true" />
+      <span className="tabular">{label}</span>
+    </button>
+  );
+}
+
+function AppHeader({
+  routeName,
+  cloudConfig,
+  cloudState,
+  generateJob,
+  onNavigate,
+  onSyncNow,
+  onOpenGenerate,
+  onResumeGenerate,
+  onOpenSettings,
+}: {
+  routeName: Route["name"];
+  cloudConfig: CloudSyncConfig;
+  cloudState: { status: string; message?: string };
+  generateJob: GenerateJobState;
+  onNavigate: (hash: string) => void;
+  onSyncNow: () => void;
+  onOpenGenerate: () => void;
+  onResumeGenerate: () => void;
+  onOpenSettings: () => void;
+}) {
+  return (
+    <header className={styles.topHeader}>
+      <div className={styles.leftCluster}>
+        <button type="button" className={styles.brand} onClick={() => onNavigate("#/")}>
+          <span className={styles.brandMark}>I</span>
+          <span className={styles.brandText}>IELTS Reading Studio</span>
+        </button>
+
+        <nav className={styles.nav} aria-label="主导航">
+          {NAV_ITEMS.map(({ name, hash, label, Icon }) => {
+            const active = routeName === name;
+            return (
+              <button
+                key={name}
+                type="button"
+                aria-current={active ? "page" : undefined}
+                className={active ? `${styles.navBtn} ${styles.navBtnActive}` : styles.navBtn}
+                onClick={() => onNavigate(hash)}
+              >
+                <Icon size={15} />
+                {label}
+              </button>
+            );
+          })}
+        </nav>
+      </div>
+
+      <div className={styles.rightCluster}>
+        <SyncStatusButton cloudConfig={cloudConfig} cloudState={cloudState} onSyncNow={onSyncNow} />
+        {generateJob.status === "running" ? (
+          <button type="button" className={`${styles.jobBtnRunning} tabular`} onClick={onResumeGenerate}>
+            <span className={styles.jobDot} aria-hidden="true" />
+            出题中 {generateJob.seconds}s
+          </button>
+        ) : (
+          <button
+            type="button"
+            className={btnStyles.btnPrimary}
+            style={{ padding: "7px 12px", fontSize: 13 }}
+            onClick={onOpenGenerate}
+          >
+            <SparklesIcon size={14} />
+            AI 出题
+          </button>
+        )}
+        <button
+          type="button"
+          className={btnStyles.iconBtn}
+          aria-label="设置与备份"
+          title="设置与数据备份"
+          onClick={onOpenSettings}
+        >
+          <SettingsIcon size={18} />
+        </button>
+      </div>
+    </header>
+  );
 }
 
 function StudioShell() {
@@ -102,217 +235,92 @@ function StudioShell() {
     }
   }, []);
 
+  const openGenerateModal = useCallback(
+    (focusKinds: QuestionKind[] = []) => {
+      if (focusKinds.length === 0 && generateJob.status === "done" && !genOpen) {
+        resetGenerate();
+      }
+      setGenFocusKinds(focusKinds);
+      setGenOpen(true);
+    },
+    [generateJob.status, genOpen, resetGenerate],
+  );
+
   const openPassage = route.name === "passage" ? passages.find((p) => p.id === route.id) : undefined;
   const openEntry = openPassage ? doc.progress[openPassage.id] : undefined;
-  const resolvedPassageMode: "exam" | "review" | null = openPassage
-    ? route.name === "passage" && route.mode
-      ? route.mode
-      : openEntry?.active
-        ? "exam"
-        : (openEntry?.attempts.length ?? 0) > 0
-          ? "review"
-          : "exam"
-    : null;
-
+  const resolvedPassageMode = openPassage ? resolvePassageMode(route, openEntry) : null;
   const isFocusedSurface = Boolean(openPassage && resolvedPassageMode);
 
-  return (
-    <div className={styles.appShell}>
-      {!isFocusedSurface ? (
-        <header className={styles.topHeader}>
-          <div className={styles.leftCluster}>
-            <button type="button" className={styles.brand} onClick={() => navigate("#/")}>
-              <span className={styles.brandMark}>I</span>
-              <span className={styles.brandText}>IELTS Reading Studio</span>
-            </button>
-
-            <nav className={styles.nav} aria-label="主导航">
-              <button
-                type="button"
-                aria-current={route.name === "library" ? "page" : undefined}
-                className={route.name === "library" ? `${styles.navBtn} ${styles.navBtnActive}` : styles.navBtn}
-                onClick={() => navigate("#/")}
-              >
-                <BookOpenIcon size={15} />
-                题库
-              </button>
-              <button
-                type="button"
-                aria-current={route.name === "words" ? "page" : undefined}
-                className={route.name === "words" ? `${styles.navBtn} ${styles.navBtnActive}` : styles.navBtn}
-                onClick={() => navigate("#/words")}
-              >
-                <CardsIcon size={15} />
-                单词
-              </button>
-              <button
-                type="button"
-                aria-current={route.name === "paraphrases" ? "page" : undefined}
-                className={route.name === "paraphrases" ? `${styles.navBtn} ${styles.navBtnActive}` : styles.navBtn}
-                onClick={() => navigate("#/paraphrases")}
-              >
-                <ArrowLeftRightIcon size={15} />
-                替换
-              </button>
-              <button
-                type="button"
-                aria-current={route.name === "analytics" ? "page" : undefined}
-                className={route.name === "analytics" ? `${styles.navBtn} ${styles.navBtnActive}` : styles.navBtn}
-                onClick={() => navigate("#/analytics")}
-              >
-                <BarChartIcon size={15} />
-                分析
-              </button>
-            </nav>
-          </div>
-
-          <div className={styles.rightCluster}>
-            {cloudConfig.enabled ? (
-              <button
-                type="button"
-                className={
-                  cloudState.status === "error"
-                    ? `${styles.syncPill} ${styles.syncPillErr}`
-                    : styles.syncPill
-                }
-                title={
-                  cloudState.status === "error"
-                    ? `${cloudState.message || "云同步失败"}（点击立即重试）`
-                    : cloudState.message || "云端同步已开启（点击立即同步）"
-                }
-                onClick={() => void syncNow()}
-              >
-                <span
-                  className={`${styles.syncDot} ${
-                    cloudState.status === "syncing"
-                      ? styles.syncDotSyncing
-                      : cloudState.status === "error"
-                        ? styles.syncDotErr
-                        : cloudState.status === "ok"
-                          ? styles.syncDotOk
-                          : ""
-                  }`}
-                  aria-hidden="true"
-                />
-                <span className="tabular">
-                  {cloudState.status === "syncing"
-                    ? "同步中"
-                    : cloudState.status === "error"
-                      ? "同步失败"
-                      : cloudConfig.lastRevision != null
-                        ? `r${cloudConfig.lastRevision}`
-                        : "云同步"}
-                </span>
-              </button>
-            ) : null}
-            {generateJob.status === "running" ? (
-              <button
-                type="button"
-                className={`${styles.jobBtnRunning} tabular`}
-                onClick={() => setGenOpen(true)}
-              >
-                <span className={styles.jobDot} aria-hidden="true" />
-                出题中 {generateJob.seconds}s
-              </button>
-            ) : (
-              <button
-                type="button"
-                className={btnStyles.btnPrimary}
-                style={{ padding: "7px 12px", fontSize: 13 }}
-                onClick={() => {
-                  if (generateJob.status === "done" && !genOpen) {
-                    resetGenerate();
-                  }
-                  setGenFocusKinds([]);
-                  setGenOpen(true);
-                }}
-              >
-                <SparklesIcon size={14} />
-                AI 出题
-              </button>
-            )}
-            <button
-              type="button"
-              className={btnStyles.iconBtn}
-              aria-label="设置与备份"
-              title="设置与数据备份"
-              onClick={() => setSettingsOpen(true)}
-            >
-              <SettingsIcon size={18} />
-            </button>
-          </div>
-        </header>
-      ) : null}
-
-      <main className={isFocusedSurface ? styles.mainFixed : styles.mainScroll}>
-        {route.name === "library" ? (
+  function renderMainView() {
+    switch (route.name) {
+      case "library":
+        return (
           <LibraryPage
             onOpenExam={(id) => navigate(`#/p/${encodeURIComponent(id)}/exam`)}
             onOpenReview={(id) => navigate(`#/p/${encodeURIComponent(id)}/review`)}
             onOpenWords={() => navigate("#/words")}
             onOpenAnalytics={() => navigate("#/analytics")}
             onOpenImport={() => setSettingsOpen(true)}
-            onOpenGenerate={() => {
-              if (generateJob.status === "done" && !genOpen) {
-                resetGenerate();
-              }
-              setGenFocusKinds([]);
-              setGenOpen(true);
-            }}
+            onOpenGenerate={() => openGenerateModal()}
             onToast={pushToast}
           />
-        ) : route.name === "words" ? (
+        );
+      case "words":
+        return (
           <WordsPage
             key={`${route.scope ?? "all"}-${route.source ?? ""}`}
             initialScope={route.scope}
             initialSourceId={route.source}
             onGoLibrary={() => navigate("#/")}
           />
-        ) : route.name === "paraphrases" ? (
+        );
+      case "paraphrases":
+        return (
           <ParaphrasesPage
             onGoLibrary={() => navigate("#/")}
-            onJumpReview={(passageId, qNum) =>
-              navigate(`#/p/${encodeURIComponent(passageId)}/review?q=${qNum}`)
-            }
+            onJumpReview={(passageId, qNum) => navigate(`#/p/${encodeURIComponent(passageId)}/review?q=${qNum}`)}
           />
-        ) : route.name === "analytics" ? (
+        );
+      case "analytics":
+        return (
           <AnalyticsPage
-            onJumpReview={(passageId, qNum) =>
-              navigate(`#/p/${encodeURIComponent(passageId)}/review?q=${qNum}`)
-            }
-            onPracticeWeakKinds={(kinds) => {
-              setGenFocusKinds(kinds);
-              setGenOpen(true);
-            }}
+            onJumpReview={(passageId, qNum) => navigate(`#/p/${encodeURIComponent(passageId)}/review?q=${qNum}`)}
+            onPracticeWeakKinds={(kinds) => openGenerateModal(kinds)}
           />
-        ) : openPassage && resolvedPassageMode === "exam" ? (
-          <ExamPage
-            passage={openPassage}
-            onBack={() => navigate("#/")}
-            onSubmitted={() => {
-              pushToast("答卷已提交，进入精讲复盘", "success");
-              navigate(`#/p/${encodeURIComponent(openPassage.id)}/review`);
-            }}
-            onAbandoned={(hasHistory) => {
-              pushToast("已放弃本轮作答");
-              navigate(hasHistory ? `#/p/${encodeURIComponent(openPassage.id)}/review` : "#/");
-            }}
-            onOpenReview={() => navigate(`#/p/${encodeURIComponent(openPassage.id)}/review`)}
-          />
-        ) : openPassage && resolvedPassageMode === "review" ? (
-          <ReviewPage
-            passage={openPassage}
-            initialQuestion={route.name === "passage" ? route.question : undefined}
-            onBack={() => navigate("#/")}
-            onRetake={() => {
-              dispatch({ type: "startAttempt", id: openPassage.id });
-              navigate(`#/p/${encodeURIComponent(openPassage.id)}/exam`);
-            }}
-            onPracticeVocab={() =>
-              navigate(`#/words?source=${encodeURIComponent(openPassage.id)}`)
-            }
-          />
-        ) : (
+        );
+      case "passage": {
+        if (openPassage && resolvedPassageMode === "exam") {
+          return (
+            <ExamPage
+              passage={openPassage}
+              onBack={() => navigate("#/")}
+              onSubmitted={() => {
+                pushToast("答卷已提交，进入精讲复盘", "success");
+                navigate(`#/p/${encodeURIComponent(openPassage.id)}/review`);
+              }}
+              onAbandoned={(hasHistory) => {
+                pushToast("已放弃本轮作答");
+                navigate(hasHistory ? `#/p/${encodeURIComponent(openPassage.id)}/review` : "#/");
+              }}
+              onOpenReview={() => navigate(`#/p/${encodeURIComponent(openPassage.id)}/review`)}
+            />
+          );
+        }
+        if (openPassage && resolvedPassageMode === "review") {
+          return (
+            <ReviewPage
+              passage={openPassage}
+              initialQuestion={route.question}
+              onBack={() => navigate("#/")}
+              onRetake={() => {
+                dispatch({ type: "startAttempt", id: openPassage.id });
+                navigate(`#/p/${encodeURIComponent(openPassage.id)}/exam`);
+              }}
+              onPracticeVocab={() => navigate(`#/words?source=${encodeURIComponent(openPassage.id)}`)}
+            />
+          );
+        }
+        return (
           <div className={btnStyles.errorCard}>
             <h1 className={btnStyles.errorTitle}>未找到该文章</h1>
             <p className={btnStyles.errorMsg}>请求的文章不存在或已被删除。</p>
@@ -320,8 +328,28 @@ function StudioShell() {
               返回题库首页
             </button>
           </div>
-        )}
-      </main>
+        );
+      }
+    }
+  }
+
+  return (
+    <div className={styles.appShell}>
+      {!isFocusedSurface ? (
+        <AppHeader
+          routeName={route.name}
+          cloudConfig={cloudConfig}
+          cloudState={cloudState}
+          generateJob={generateJob}
+          onNavigate={navigate}
+          onSyncNow={() => void syncNow()}
+          onOpenGenerate={() => openGenerateModal()}
+          onResumeGenerate={() => setGenOpen(true)}
+          onOpenSettings={() => setSettingsOpen(true)}
+        />
+      ) : null}
+
+      <main className={isFocusedSurface ? styles.mainFixed : styles.mainScroll}>{renderMainView()}</main>
 
       {genOpen ? (
         <GenerateModal
@@ -338,11 +366,7 @@ function StudioShell() {
         />
       ) : null}
 
-      <SettingsDrawer
-        open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
-        onToast={pushToast}
-      />
+      <SettingsDrawer open={settingsOpen} onClose={() => setSettingsOpen(false)} onToast={pushToast} />
 
       <ToastList items={toasts} />
     </div>

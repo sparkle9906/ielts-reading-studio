@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseModelPassage } from "./parse.ts";
+import { parseDoc, parseModelPassage } from "./parse.ts";
 
 describe("parseModelPassage resilience", () => {
   it("normalizes missing paragraph labels, string paragraphs, wrapper objects, and string numbers", () => {
@@ -55,5 +55,12 @@ describe("parseModelPassage resilience", () => {
     expect(passage.groups[1]?.questions[0]?.number).toBe(2);
     expect(passage.vocab).toHaveLength(1);
     expect(passage.vocab[0]?.glossZh).toBe("化能合成的");
+  });
+
+  it("parses settings.aiRoute and falls back to auto for missing or invalid values", () => {
+    expect(parseDoc({}).settings.aiRoute).toBe("auto");
+    expect(parseDoc({ settings: { aiRoute: "invalid-mode" } }).settings.aiRoute).toBe("auto");
+    expect(parseDoc({ settings: { aiRoute: "direct" } }).settings.aiRoute).toBe("direct");
+    expect(parseDoc({ settings: { aiRoute: "cloud" } }).settings.aiRoute).toBe("cloud");
   });
 });

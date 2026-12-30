@@ -183,74 +183,98 @@ export function summarizeDoc(doc: Doc): DocImportSummary {
   };
 }
 
-export function mergeDoc(current: Doc, incoming: Doc): Doc {
-  // Merge deletion tombstones (keep max timestamp per deleted passage id)
-  const deletedPassages: Record<string, number> = { ...current.deletedPassages };
-  for (const [id, ts] of Object.entries(incoming.deletedPassages)) {
-    deletedPassages[id] = Math.max(deletedPassages[id] ?? 0, ts);
+function mergeDeletedPassages(
+  currentDeleted: Record<string, number>,
+  incomingDeleted: Record<string, number>,
+): Record<string, number> {
+  const merged: Record<string, number> = { ...currentDeleted };
+  for (const [id, ts] of Object.entries(incomingDeleted)) {
+    merged[id] = Math.max(merged[id] ?? 0, ts);
   }
+  return merged;
+}
 
-  // Merge passages by id, skipping tombstoned ids (prefer current on id collision while preserving option zh)
-  const passageIndexById = new Map<string, number>();
+function mergePassages(
+  currentPassages: Passage[],
+  incomingPassages: Passage[],
+  deletedPassages: Record<string, number>,
+): Passage[] {
+  const indexById = new Map<string, number>();
   const passages: Passage[] = [];
-  for (const p of [...current.passages, ...incoming.passages]) {
+  for (const p of [...currentPassages, ...incomingPassages]) {
     if (deletedPassages[p.id] !== undefined) continue;
-    const existingIdx = passageIndexById.get(p.id);
+    const existingIdx = indexById.get(p.id);
     if (existingIdx !== undefined) {
       passages[existingIdx] = mergePassageTranslations(passages[existingIdx]!, p);
       continue;
     }
-    passageIndexById.set(p.id, passages.length);
+    indexById.set(p.id, passages.length);
     passages.push(p);
   }
-  const passageById = new Map(passages.map((p) => [p.id, p]));
+  return passages;
+}
 
-  // Merge progress across all passage IDs, deduplicating attempts, re-grading non-empty answers, and dropping stale active
-  const progress: Record<string, PassageProgress> = {};
-  const allProgressIds = new Set([
-    ...Object.keys(current.progress),
-    ...Object.keys(incoming.progress),
-  ]);
+function mergePassageProgressEntry(
+  passageId: string,
+  curEntry: PassageProgress,
+  incEntry: PassageProgress,
+  passage?: Passage,
+): PassageProgress {
+  const attempts = [...curEntry.attempts];
+  const indexByKey = new Map<string, number>();
+  attempts.forEach((att, idx) => {
+    indexByKey.set(canonicalAttemptKey(att.id, passageId), idx);
+  });
 
-  for (const passageId of allProgressIds) {
-    if (deletedPassages[passageId] !== undefined) continue;
-    const curEntry = current.progress[passageId] ?? { active: null, attempts: [] };
-    const incEntry = incoming.progress[passageId] ?? { active: null, attempts: [] };
-
-    const attempts = [...curEntry.attempts];
-    const indexByKey = new Map<string, number>();
-    attempts.forEach((att, idx) => {
-      indexByKey.set(canonicalAttemptKey(att.id, passageId), idx);
-    });
-
-    for (const incAtt of incEntry.attempts) {
-      const key = canonicalAttemptKey(incAtt.id, passageId);
-      const existingIdx = indexByKey.get(key);
-      if (existingIdx !== undefined) {
-        const existing = attempts[existingIdx]!;
-        attempts[existingIdx] = {
-          ...existing,
-          errorTags: { ...incAtt.errorTags, ...existing.errorTags },
-        };
-      } else {
-        indexByKey.set(key, attempts.length);
-        attempts.push(incAtt);
-      }
+  for (const incAtt of incEntry.attempts) {
+    const key = canonicalAttemptKey(incAtt.id, passageId);
+    const existingIdx = indexByKey.get(key);
+    if (existingIdx !== undefined) {
+      const existing = attempts[existingIdx]!;
+      attempts[existingIdx] = {
+        ...existing,
+        errorTags: { ...incAtt.errorTags, ...existing.errorTags },
+      };
+    } else {
+      indexByKey.set(key, attempts.length);
+      attempts.push(incAtt);
     }
-
-    attempts.sort((a, b) => a.completedAt.localeCompare(b.completedAt));
-
-    const active = pickActive(curEntry.active, incEntry.active);
-    const activeClearedAt = pickNewerClearedAt(curEntry.activeClearedAt, incEntry.activeClearedAt);
-    progress[passageId] = sanitizeProgressEntry(
-      activeClearedAt ? { active, attempts, activeClearedAt } : { active, attempts },
-      passageById.get(passageId),
-    );
   }
 
-  // Merge highlights by id
-  const highlights = { ...current.highlights };
-  for (const [passageId, incList] of Object.entries(incoming.highlights)) {
+  attempts.sort((a, b) => a.completedAt.localeCompare(b.completedAt));
+
+  const active = pickActive(curEntry.active, incEntry.active);
+  const activeClearedAt = pickNewerClearedAt(curEntry.activeClearedAt, incEntry.activeClearedAt);
+  return sanitizeProgressEntry(
+    activeClearedAt ? { active, attempts, activeClearedAt } : { active, attempts },
+    passage,
+  );
+}
+
+function mergeProgress(
+  currentProgress: Record<string, PassageProgress>,
+  incomingProgress: Record<string, PassageProgress>,
+  deletedPassages: Record<string, number>,
+  passageById: Map<string, Passage>,
+): Record<string, PassageProgress> {
+  const progress: Record<string, PassageProgress> = {};
+  const allIds = new Set([...Object.keys(currentProgress), ...Object.keys(incomingProgress)]);
+  for (const passageId of allIds) {
+    if (deletedPassages[passageId] !== undefined) continue;
+    const curEntry = currentProgress[passageId] ?? { active: null, attempts: [] };
+    const incEntry = incomingProgress[passageId] ?? { active: null, attempts: [] };
+    progress[passageId] = mergePassageProgressEntry(passageId, curEntry, incEntry, passageById.get(passageId));
+  }
+  return progress;
+}
+
+function mergeHighlights(
+  currentHighlights: Doc["highlights"],
+  incomingHighlights: Doc["highlights"],
+  deletedPassages: Record<string, number>,
+): Doc["highlights"] {
+  const highlights = { ...currentHighlights };
+  for (const [passageId, incList] of Object.entries(incomingHighlights)) {
     const curList = highlights[passageId] ?? [];
     const seen = new Set(curList.map((h) => h.id));
     const mergedList = [...curList];
@@ -264,50 +288,51 @@ export function mergeDoc(current: Doc, incoming: Doc): Doc {
       highlights[passageId] = mergedList;
     }
   }
-
   for (const deletedId of Object.keys(deletedPassages)) {
     delete highlights[deletedId];
   }
+  return highlights;
+}
 
-  // Merge vocabSrs: prefer newer lastReviewedAt, union starred, max misses
-  const vocabSrs: Record<string, VocabSrsState> = { ...current.vocabSrs };
-  for (const [rawWord, incState] of Object.entries(incoming.vocabSrs)) {
+function mergeVocabSrs(
+  currentVocab: Record<string, VocabSrsState>,
+  incomingVocab: Record<string, VocabSrsState>,
+): Record<string, VocabSrsState> {
+  const vocabSrs: Record<string, VocabSrsState> = { ...currentVocab };
+  for (const [rawWord, incState] of Object.entries(incomingVocab)) {
     const key = rawWord.toLowerCase();
     const curState = vocabSrs[key];
-    if (curState) {
-      const newer = incState.lastReviewedAt >= curState.lastReviewedAt ? incState : curState;
-      vocabSrs[key] = {
-        ...newer,
-        starred: curState.starred || incState.starred,
-        misses: Math.max(curState.misses, incState.misses),
-      };
-    } else {
+    if (!curState) {
       vocabSrs[key] = incState;
+      continue;
     }
+    const newer = incState.lastReviewedAt >= curState.lastReviewedAt ? incState : curState;
+    vocabSrs[key] = {
+      ...newer,
+      starred: curState.starred || incState.starred,
+      misses: Math.max(curState.misses, incState.misses),
+    };
   }
+  return vocabSrs;
+}
 
-  // Merge settings by settingsUpdatedAt timestamp, preserving per-provider profiles
-  const incomingWins = incoming.settingsUpdatedAt > current.settingsUpdatedAt;
-  const primary = incomingWins ? incoming.settings : current.settings;
-  const secondary = incomingWins ? current.settings : incoming.settings;
+const PROVIDER_KEYS: AIProvider[] = ["gemini", "openai", "anthropic", "custom"];
 
-  const providerKeys: AIProvider[] = ["gemini", "openai", "anthropic", "custom"];
+function mergeSettings(primary: Settings, secondary: Settings): Settings {
   const mergedProfiles: Partial<Record<AIProvider, AIProviderProfile>> = {};
-  for (const key of providerKeys) {
+  for (const key of PROVIDER_KEYS) {
     const pProf = primary.providerProfiles?.[key];
     const sProf = secondary.providerProfiles?.[key];
     if (pProf && sProf) {
       mergedProfiles[key] = pProf.apiKey.trim() || !sProf.apiKey.trim() ? pProf : { ...pProf, apiKey: sProf.apiKey };
-    } else if (pProf) {
-      mergedProfiles[key] = pProf;
-    } else if (sProf) {
-      mergedProfiles[key] = sProf;
+    } else if (pProf || sProf) {
+      mergedProfiles[key] = pProf ?? sProf;
     }
   }
 
   const sameProvider = !primary.aiProvider || !secondary.aiProvider || primary.aiProvider === secondary.aiProvider;
   const fallbackTop = sameProvider && !primary.apiKey.trim() && Boolean(secondary.apiKey.trim());
-  const settings: Settings = {
+  return {
     ...primary,
     apiKey: fallbackTop ? secondary.apiKey : primary.apiKey,
     apiBase: fallbackTop ? secondary.apiBase : primary.apiBase,
@@ -320,6 +345,20 @@ export function mergeDoc(current: Doc, incoming: Doc): Doc {
       chatId: primary.bot.chatId.trim() ? primary.bot.chatId : secondary.bot.chatId,
     },
   };
+}
+
+export function mergeDoc(current: Doc, incoming: Doc): Doc {
+  const deletedPassages = mergeDeletedPassages(current.deletedPassages, incoming.deletedPassages);
+  const passages = mergePassages(current.passages, incoming.passages, deletedPassages);
+  const passageById = new Map(passages.map((p) => [p.id, p]));
+  const progress = mergeProgress(current.progress, incoming.progress, deletedPassages, passageById);
+  const highlights = mergeHighlights(current.highlights, incoming.highlights, deletedPassages);
+  const vocabSrs = mergeVocabSrs(current.vocabSrs, incoming.vocabSrs);
+
+  const incomingWins = incoming.settingsUpdatedAt > current.settingsUpdatedAt;
+  const settings = incomingWins
+    ? mergeSettings(incoming.settings, current.settings)
+    : mergeSettings(current.settings, incoming.settings);
 
   return {
     schemaVersion: 2,

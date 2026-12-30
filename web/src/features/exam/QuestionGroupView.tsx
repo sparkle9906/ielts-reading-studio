@@ -1,7 +1,7 @@
+import { FlagIcon } from "../../components/Icons.tsx";
 import { wordCount } from "../../core/grade.ts";
 import { groupInstruction } from "../../core/instructions.ts";
-import { FlagIcon } from "../../components/Icons.tsx";
-import type { Option, QuestionGroup } from "../../types/domain.ts";
+import type { Option, Question, QuestionGroup } from "../../types/domain.ts";
 import styles from "./ExamPage.module.css";
 
 const TFNG_OPTIONS: Option[] = [
@@ -30,6 +30,141 @@ function hasDistinctText(opt: Option): boolean {
 }
 
 const MATCH_KINDS = new Set(["headings", "information", "features"]);
+
+function QuestionRow({
+  group,
+  question,
+  picked,
+  isCurrent,
+  isFlagged,
+  trackUsed,
+  usedByMap,
+  onSelectCurrent,
+  onAnswer,
+  onToggleFlag,
+}: {
+  group: QuestionGroup;
+  question: Question;
+  picked: string;
+  isCurrent: boolean;
+  isFlagged: boolean;
+  trackUsed: boolean;
+  usedByMap: Map<string, number>;
+  onSelectCurrent: (num: number) => void;
+  onAnswer: (num: number, value: string) => void;
+  onToggleFlag: (num: number) => void;
+}) {
+  const own = question.options;
+  const options = choicesFor(group, own);
+  const words = group.kind === "completion" ? wordCount(picked) : 0;
+  const overLimit = group.kind === "completion" && group.wordLimit != null && words > group.wordLimit;
+
+  function renderInput() {
+    if (group.kind === "completion") {
+      return (
+        <div className={styles.completionWrap}>
+          <input
+            type="text"
+            className={styles.completionInput}
+            placeholder="输入原文词..."
+            value={picked}
+            onFocus={() => onSelectCurrent(question.number)}
+            onChange={(e) => onAnswer(question.number, e.target.value)}
+          />
+          {group.wordLimit != null ? (
+            <span className={`${overLimit ? styles.wordCountOver : styles.wordCountBadge} tabular`}>
+              {words} / {group.wordLimit} {group.wordLimit === 1 ? "word" : "words"}
+              {overLimit ? " · 超出词数限制" : ""}
+            </span>
+          ) : null}
+        </div>
+      );
+    }
+
+    if (own && own.some(hasDistinctText)) {
+      return (
+        <div className={styles.choiceList}>
+          {options.map((opt) => {
+            const active = picked === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                className={active ? `${styles.choiceBtn} ${styles.choiceBtnPicked}` : styles.choiceBtn}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSelectCurrent(question.number);
+                  onAnswer(question.number, active ? "" : opt.id);
+                }}
+              >
+                <span className={styles.choiceLetter}>{opt.id}</span>
+                <span>{opt.en}</span>
+              </button>
+            );
+          })}
+        </div>
+      );
+    }
+
+    return (
+      <div className={styles.pillOptions}>
+        {options.map((opt) => {
+          const active = picked === opt.id;
+          const usedQ = trackUsed ? usedByMap.get(opt.id.trim().toLowerCase()) : undefined;
+          const usedElsewhere = usedQ != null && usedQ !== question.number ? usedQ : undefined;
+          let cls = styles.optBtn;
+          if (active) cls = `${styles.optBtn} ${styles.optBtnPicked}`;
+          else if (usedElsewhere != null) cls = `${styles.optBtn} ${styles.optBtnUsed}`;
+
+          return (
+            <button
+              key={opt.id}
+              type="button"
+              className={cls}
+              title={usedElsewhere != null ? `已在第 ${usedElsewhere} 题使用` : undefined}
+              onClick={(e) => {
+                e.stopPropagation();
+                onSelectCurrent(question.number);
+                onAnswer(question.number, active ? "" : opt.id);
+              }}
+            >
+              {opt.id}
+            </button>
+          );
+        })}
+      </div>
+    );
+  }
+
+  return (
+    <article
+      id={`exam-q-${question.number}`}
+      className={isCurrent ? `${styles.qItem} ${styles.qItemCurrent}` : styles.qItem}
+      onClick={() => onSelectCurrent(question.number)}
+    >
+      <div className={styles.qTop}>
+        <p className={styles.qStem}>
+          <span className={`${styles.qNumBadge} tabular`}>{question.number}</span>
+          {question.stemEn}
+        </p>
+        <button
+          type="button"
+          aria-label={isFlagged ? `取消标记第 ${question.number} 题` : `标记第 ${question.number} 题存疑`}
+          title="标记/取消标记 (F)"
+          className={isFlagged ? `${styles.flagBtn} ${styles.flagBtnActive}` : styles.flagBtn}
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleFlag(question.number);
+          }}
+        >
+          <FlagIcon size={13} filled={isFlagged} />
+          {isFlagged ? "已标" : "标记"}
+        </button>
+      </div>
+      {renderInput()}
+    </article>
+  );
+}
 
 export function QuestionGroupView({
   group,
@@ -89,117 +224,21 @@ export function QuestionGroupView({
         </ul>
       ) : null}
 
-      {group.questions.map((question) => {
-        const picked = answers[question.number] ?? "";
-        const isCurrent = currentQuestion === question.number;
-        const isFlagged = flags.includes(question.number);
-        const own = question.options;
-        const options = choicesFor(group, own);
-        const words = group.kind === "completion" ? wordCount(picked) : 0;
-        const overLimit =
-          group.kind === "completion" && group.wordLimit != null && words > group.wordLimit;
-
-        return (
-          <article
-            key={question.number}
-            id={`exam-q-${question.number}`}
-            className={isCurrent ? `${styles.qItem} ${styles.qItemCurrent}` : styles.qItem}
-            onClick={() => onSelectCurrent(question.number)}
-          >
-            <div className={styles.qTop}>
-              <p className={styles.qStem}>
-                <span className={`${styles.qNumBadge} tabular`}>{question.number}</span>
-                {question.stemEn}
-              </p>
-              <button
-                type="button"
-                aria-label={isFlagged ? `取消标记第 ${question.number} 题` : `标记第 ${question.number} 题存疑`}
-                title="标记/取消标记 (F)"
-                className={isFlagged ? `${styles.flagBtn} ${styles.flagBtnActive}` : styles.flagBtn}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onToggleFlag(question.number);
-                }}
-              >
-                <FlagIcon size={13} filled={isFlagged} />
-                {isFlagged ? "已标" : "标记"}
-              </button>
-            </div>
-
-            {group.kind === "completion" ? (
-              <div className={styles.completionWrap}>
-                <input
-                  type="text"
-                  className={styles.completionInput}
-                  placeholder="输入原文词..."
-                  value={picked}
-                  onFocus={() => onSelectCurrent(question.number)}
-                  onChange={(e) => onAnswer(question.number, e.target.value)}
-                />
-                {group.wordLimit != null ? (
-                  <span className={`${overLimit ? styles.wordCountOver : styles.wordCountBadge} tabular`}>
-                    {words} / {group.wordLimit} {group.wordLimit === 1 ? "word" : "words"}
-                    {overLimit ? " · 超出词数限制" : ""}
-                  </span>
-                ) : null}
-              </div>
-            ) : own && own.some(hasDistinctText) ? (
-              <div className={styles.choiceList}>
-                {options.map((opt) => {
-                  const active = picked === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      className={active ? `${styles.choiceBtn} ${styles.choiceBtnPicked}` : styles.choiceBtn}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onSelectCurrent(question.number);
-                        onAnswer(question.number, active ? "" : opt.id);
-                      }}
-                    >
-                      <span className={styles.choiceLetter}>{opt.id}</span>
-                      <span>{opt.en}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            ) : (
-              <div className={styles.pillOptions}>
-                {options.map((opt) => {
-                  const active = picked === opt.id;
-                  const usedElsewhere = trackUsed
-                    ? (() => {
-                        const qNum = usedByMap.get(opt.id.trim().toLowerCase());
-                        return qNum != null && qNum !== question.number ? qNum : undefined;
-                      })()
-                    : undefined;
-                  const cls = active
-                    ? `${styles.optBtn} ${styles.optBtnPicked}`
-                    : usedElsewhere != null
-                      ? `${styles.optBtn} ${styles.optBtnUsed}`
-                      : styles.optBtn;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      className={cls}
-                      title={usedElsewhere != null ? `已在第 ${usedElsewhere} 题使用` : undefined}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onSelectCurrent(question.number);
-                        onAnswer(question.number, active ? "" : opt.id);
-                      }}
-                    >
-                      {opt.id}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </article>
-        );
-      })}
+      {group.questions.map((question) => (
+        <QuestionRow
+          key={question.number}
+          group={group}
+          question={question}
+          picked={answers[question.number] ?? ""}
+          isCurrent={currentQuestion === question.number}
+          isFlagged={flags.includes(question.number)}
+          trackUsed={trackUsed}
+          usedByMap={usedByMap}
+          onSelectCurrent={onSelectCurrent}
+          onAnswer={onAnswer}
+          onToggleFlag={onToggleFlag}
+        />
+      ))}
     </section>
   );
 }

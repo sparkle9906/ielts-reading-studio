@@ -175,62 +175,43 @@ enum ParaphraseExtractor {
         return inRange.isEmpty ? closest : inRange.joined()
     }
 
-    private static func findExample(
-        passage: Passage,
-        question: Question,
-        passageExpr: String
-    ) -> (exampleEn: String?, exampleZh: String?) {
-        let candidates = extractCandidates(passageExpr)
+    private static func findSentenceIndexByQuote(_ normSents: [String], quote: String?) -> Int? {
+        guard let quote, !quote.isEmpty else { return nil }
+        let parts = quote
+            .replacingOccurrences(of: "…", with: "...")
+            .components(separatedBy: "...")
             .map(normalizeForMatch)
             .filter { !$0.isEmpty }
+        guard !parts.isEmpty else { return nil }
 
-        let targetPara = question.locateParagraph.flatMap { label in
-            passage.paragraphs.first { $0.label == label }
+        if let allHit = normSents.firstIndex(where: { s in parts.allSatisfy { s.contains($0) } }) {
+            return allHit
         }
-
-        if let para = targetPara {
-            let enSents = splitEnSentences(para.en)
-            let zhSents = splitZhSentences(para.zh)
-            let normSents = enSents.map(normalizeForMatch)
-
-            var sentIdx = normSents.firstIndex { s in
-                candidates.contains { s.contains($0) }
-            }
-
-            if sentIdx == nil, let quote = question.locateQuote, !quote.isEmpty {
-                let parts = quote
-                    .replacingOccurrences(of: "…", with: "...")
-                    .components(separatedBy: "...")
-                    .map(normalizeForMatch)
-                    .filter { !$0.isEmpty }
-                if !parts.isEmpty {
-                    sentIdx = normSents.firstIndex { s in
-                        parts.allSatisfy { s.contains($0) }
-                    }
-                    if sentIdx == nil, let longest = parts.max(by: { $0.count < $1.count }) {
-                        sentIdx = normSents.firstIndex { $0.contains(longest) }
-                        if sentIdx == nil && longest.count > 20 {
-                            let prefix = String(longest.prefix(20))
-                            sentIdx = normSents.firstIndex { $0.contains(prefix) }
-                        }
-                    }
-                }
-            }
-
-            if let idx = sentIdx {
-                return (enSents[idx], alignZhSentence(enSents: enSents, zhSents: zhSents, sentIdx: idx))
-            }
+        guard let longest = parts.max(by: { $0.count < $1.count }) else { return nil }
+        if let longestHit = normSents.firstIndex(where: { $0.contains(longest) }) {
+            return longestHit
         }
+        guard longest.count > 20 else { return nil }
+        let prefix = String(longest.prefix(20))
+        return normSents.firstIndex { $0.contains(prefix) }
+    }
 
-        for other in passage.paragraphs where other.label != targetPara?.label {
-            let enSents = splitEnSentences(other.en)
-            let zhSents = splitZhSentences(other.zh)
-            let normSents = enSents.map(normalizeForMatch)
-            if let idx = normSents.firstIndex(where: { s in candidates.contains { s.contains($0) } }) {
-                return (enSents[idx], alignZhSentence(enSents: enSents, zhSents: zhSents, sentIdx: idx))
-            }
-        }
+    private static func findSentence(
+        in paragraph: Paragraph,
+        candidates: [String],
+        locateQuote: String? = nil
+    ) -> (exampleEn: String?, exampleZh: String?)? {
+        let enSents = splitEnSentences(paragraph.en)
+        let zhSents = splitZhSentences(paragraph.zh)
+        let normSents = enSents.map(normalizeForMatch)
 
+        let sentIdx = normSents.firstIndex { s in candidates.contains { s.contains($0) } }
+            ?? findSentenceIndexByQuote(normSents, quote: locateQuote)
+        guard let idx = sentIdx else { return nil }
+        return (enSents[idx], alignZhSentence(enSents: enSents, zhSents: zhSents, sentIdx: idx))
+    }
+
+    private static func fallbackExample(question: Question, targetPara: Paragraph?) -> (exampleEn: String?, exampleZh: String?) {
         let trimmedQuote = question.locateQuote?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let trimmedStemEn = question.stemEn.trimmingCharacters(in: .whitespacesAndNewlines)
         let isHeadingPlaceholder = headingStemRegex?.firstMatch(
@@ -248,6 +229,50 @@ enum ParaphraseExtractor {
             : (!trimmedParaZh.isEmpty ? trimmedParaZh : nil)
 
         return (fallbackEn, fallbackZh)
+    }
+
+    private static func findExample(
+        passage: Passage,
+        question: Question,
+        passageExpr: String
+    ) -> (exampleEn: String?, exampleZh: String?) {
+        let candidates = extractCandidates(passageExpr)
+            .map(normalizeForMatch)
+            .filter { !$0.isEmpty }
+
+        let targetPara = question.locateParagraph.flatMap { label in
+            passage.paragraphs.first { $0.label == label }
+        }
+
+        if let para = targetPara, let match = findSentence(in: para, candidates: candidates, locateQuote: question.locateQuote) {
+            return match
+        }
+
+        for other in passage.paragraphs where other.label != targetPara?.label {
+            if let match = findSentence(in: other, candidates: candidates) {
+                return match
+            }
+        }
+
+        return fallbackExample(question: question, targetPara: targetPara)
+    }
+
+    private static func mergeRanges(_ ranges: [Range<String.Index>]) -> [Range<String.Index>] {
+        let sorted = ranges.sorted {
+            if $0.lowerBound != $1.lowerBound { return $0.lowerBound < $1.lowerBound }
+            return $0.upperBound > $1.upperBound
+        }
+        var merged: [Range<String.Index>] = []
+        for r in sorted {
+            if let last = merged.last, r.lowerBound < last.upperBound {
+                if r.upperBound > last.upperBound {
+                    merged[merged.count - 1] = last.lowerBound..<r.upperBound
+                }
+            } else {
+                merged.append(r)
+            }
+        }
+        return merged
     }
 
     static func highlightRanges(in sentence: String, passageExpr: String) -> [Range<String.Index>] {
@@ -284,68 +309,52 @@ enum ParaphraseExtractor {
             }
         }
 
-        let sorted = rawRanges.sorted {
-            if $0.lowerBound != $1.lowerBound { return $0.lowerBound < $1.lowerBound }
-            return $0.upperBound > $1.upperBound
-        }
-        var merged: [Range<String.Index>] = []
-        for r in sorted {
-            if let last = merged.last, r.lowerBound < last.upperBound {
-                if r.upperBound > last.upperBound {
-                    merged[merged.count - 1] = last.lowerBound..<r.upperBound
-                }
-            } else {
-                merged.append(r)
+        return mergeRanges(rawRanges)
+    }
+
+    private static func parseExplanationPairs(_ explanation: String) -> [(stemExpr: String, passageExpr: String, note: String?)] {
+        guard !explanation.isEmpty else { return [] }
+        var pairs: [(String, String, String?)] = []
+        for rawLine in explanation.components(separatedBy: "\n") where rawLine.contains("≈") {
+            let line = stripPrefix(rawLine)
+            for chunk in line.components(separatedBy: CharacterSet(charactersIn: "；;")) {
+                guard let idx = chunk.firstIndex(of: "≈") else { continue }
+                let stemExpr = stripPrefix(String(chunk[..<idx]))
+                let parsedRight = splitNote(String(chunk[chunk.index(after: idx)...]))
+                if stemExpr.isEmpty || parsedRight.expr.isEmpty { continue }
+                if containsHan(stemExpr) || containsHan(parsedRight.expr) { continue }
+                pairs.append((stemExpr, parsedRight.expr, parsedRight.note))
             }
         }
-        return merged
+        return pairs
     }
 
     static func extractParaphrases(passages: [Passage], progress: [String: PassageProgress]) -> [ParaphraseItem] {
         var seen = Set<String>()
         var out: [ParaphraseItem] = []
 
-        for passage in passages {
-            let completed = !(progress[passage.id]?.attempts.isEmpty ?? true)
-            if !completed { continue }
-
+        for passage in passages where !(progress[passage.id]?.attempts.isEmpty ?? true) {
             for group in passage.groups {
                 for question in group.questions {
-                    if question.explanation.isEmpty { continue }
-                    for rawLine in question.explanation.components(separatedBy: "\n") {
-                        if !rawLine.contains("≈") { continue }
-                        let line = stripPrefix(rawLine)
-                        let chunks = line.components(separatedBy: CharacterSet(charactersIn: "；;"))
-                        for chunk in chunks {
-                            guard let idx = chunk.firstIndex(of: "≈") else { continue }
-                            let stemExpr = stripPrefix(String(chunk[..<idx]))
-                            let right = String(chunk[chunk.index(after: idx)...])
-                            let parsedRight = splitNote(right)
-                            let passageExpr = parsedRight.expr
+                    for pair in parseExplanationPairs(question.explanation) {
+                        let dedupeKey = "\(pair.stemExpr.lowercased())||\(pair.passageExpr.lowercased())"
+                        if seen.contains(dedupeKey) { continue }
+                        seen.insert(dedupeKey)
 
-                            if stemExpr.isEmpty || passageExpr.isEmpty { continue }
-                            if containsHan(stemExpr) || containsHan(passageExpr) { continue }
-
-                            let dedupeKey = "\(stemExpr.lowercased())||\(passageExpr.lowercased())"
-                            if seen.contains(dedupeKey) { continue }
-                            seen.insert(dedupeKey)
-
-                            let example = findExample(passage: passage, question: question, passageExpr: passageExpr)
-
-                            out.append(ParaphraseItem(
-                                id: "\(passage.id)-q\(question.number)-\(out.count)",
-                                stemExpr: stemExpr,
-                                passageExpr: passageExpr,
-                                note: parsedRight.note,
-                                exampleEn: example.exampleEn,
-                                exampleZh: example.exampleZh,
-                                passageId: passage.id,
-                                passageTitleEn: passage.titleEn,
-                                passageTitleZh: passage.titleZh,
-                                questionNumber: question.number,
-                                kind: group.kind
-                            ))
-                        }
+                        let example = findExample(passage: passage, question: question, passageExpr: pair.passageExpr)
+                        out.append(ParaphraseItem(
+                            id: "\(passage.id)-q\(question.number)-\(out.count)",
+                            stemExpr: pair.stemExpr,
+                            passageExpr: pair.passageExpr,
+                            note: pair.note,
+                            exampleEn: example.exampleEn,
+                            exampleZh: example.exampleZh,
+                            passageId: passage.id,
+                            passageTitleEn: passage.titleEn,
+                            passageTitleZh: passage.titleZh,
+                            questionNumber: question.number,
+                            kind: group.kind
+                        ))
                     }
                 }
             }
