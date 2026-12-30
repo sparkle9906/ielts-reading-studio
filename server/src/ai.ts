@@ -1,25 +1,22 @@
 import crypto from "node:crypto";
 import {
-  buildAnthropicRequestBody,
-  buildEndpointRequestBody,
+  PASSAGE_SYSTEM,
   buildGenerateUserPrompt,
   cleanModelIds,
-  extractAnthropicText,
-  extractChatText,
-  extractJsonObject,
+  createAILogger,
+  executeAIRequest,
   extractModelIdsFromPayload,
-  extractResponseMeta,
-  extractResponsesText,
+  fetchApiJson,
   isAnthropicBase,
   normalizeBase,
-  parseApiResponseBody,
-  PASSAGE_SYSTEM,
-  runProtocolFallback,
+  parseGeneratedPassage,
   sanitizeApiKey,
+  type AILogEntry,
+  type AIRequestKind,
   type GenerateOptions,
 } from "../../web/src/core/aiShared.ts";
-import { parseModelPassage } from "../../web/src/core/parse.ts";
 import type {
+  ApiMode,
   Difficulty,
   Passage,
   QuestionKind,
@@ -27,27 +24,13 @@ import type {
   Settings,
 } from "../../web/src/types/domain.ts";
 
-export type { GenerateOptions };
+export type { AILogEntry, GenerateOptions };
 export { cleanModelIds, isAnthropicBase, sanitizeApiKey };
 
-export type AILogEntry = {
-  ts: string;
-  level: "info" | "error";
-  event: string;
-  detail: Record<string, unknown>;
-};
-
-const MAX_AI_LOGS = 80;
-const recentAILogs: AILogEntry[] = [];
+const serverLogger = createAILogger("[AI]", 80);
 
 export function getRecentAILogs(): AILogEntry[] {
-  return [...recentAILogs];
-}
-
-function previewSnippet(text: string, headLen = 280, tailLen = 180): string {
-  const compact = text.replace(/\s+/g, " ").trim();
-  if (compact.length <= headLen + tailLen + 10) return compact;
-  return `${compact.slice(0, headLen)} ... ${compact.slice(-tailLen)}`;
+  return serverLogger.getLogs();
 }
 
 export function recordAILog(
@@ -55,19 +38,7 @@ export function recordAILog(
   event: string,
   detail: Record<string, unknown>,
 ): void {
-  const entry: AILogEntry = {
-    ts: new Date().toISOString(),
-    level,
-    event,
-    detail,
-  };
-  recentAILogs.push(entry);
-  if (recentAILogs.length > MAX_AI_LOGS) {
-    recentAILogs.shift();
-  }
-  const line = `[AI] ${event} ${JSON.stringify(detail)}`;
-  if (level === "error") console.error(line);
-  else console.log(line);
+  serverLogger.record(level, event, detail);
 }
 
 const TOPICS = [
@@ -101,42 +72,39 @@ const KINDS: QuestionKind[] = [
   "choice",
   "completion",
 ];
+const VALID_API_MODES = new Set<ApiMode>(["auto", "chat", "responses"]);
+const VALID_REASONING_EFFORTS = new Set<ReasoningEffort>(["auto", "none", "low", "medium", "high"]);
 
 export type ResolvedAI = {
   apiBase: string;
   model: string;
   apiKey: string;
-  apiMode: "auto" | "chat" | "responses";
+  apiMode: ApiMode;
   reasoningEffort: ReasoningEffort;
 };
 
+function pickValidEnv<T extends string>(value: string | undefined, validSet: Set<T>, fallback: T): T {
+  return value && validSet.has(value as T) ? (value as T) : fallback;
+}
+
 export function resolveAISettings(settings: Settings): ResolvedAI {
   const cleanedKey = sanitizeApiKey(settings.apiKey);
-  const apiBase =
-    cleanedKey || !process.env.AI_API_BASE
-      ? settings.apiBase.trim() || "https://www.packyapi.ai/v1"
-      : process.env.AI_API_BASE.trim();
-  const model =
-    cleanedKey || !process.env.AI_MODEL
-      ? settings.model.trim() || "grok-4.7"
-      : process.env.AI_MODEL.trim();
-  const apiKey = cleanedKey || sanitizeApiKey(process.env.AI_API_KEY ?? "");
-  const envMode = process.env.AI_API_MODE;
-  const apiMode =
-    cleanedKey || (envMode !== "auto" && envMode !== "chat" && envMode !== "responses")
-      ? settings.apiMode
-      : envMode;
-  const envEffort = process.env.AI_REASONING_EFFORT;
-  const reasoningEffort: ReasoningEffort =
-    cleanedKey ||
-    (envEffort !== "auto" &&
-      envEffort !== "none" &&
-      envEffort !== "low" &&
-      envEffort !== "medium" &&
-      envEffort !== "high")
-      ? settings.reasoningEffort
-      : envEffort;
-  return { apiBase, model, apiKey, apiMode, reasoningEffort };
+  if (cleanedKey) {
+    return {
+      apiBase: settings.apiBase.trim() || "https://www.packyapi.ai/v1",
+      model: settings.model.trim() || "grok-4.7",
+      apiKey: cleanedKey,
+      apiMode: settings.apiMode,
+      reasoningEffort: settings.reasoningEffort,
+    };
+  }
+  return {
+    apiBase: process.env.AI_API_BASE?.trim() || settings.apiBase.trim() || "https://www.packyapi.ai/v1",
+    model: process.env.AI_MODEL?.trim() || settings.model.trim() || "grok-4.7",
+    apiKey: sanitizeApiKey(process.env.AI_API_KEY ?? ""),
+    apiMode: pickValidEnv(process.env.AI_API_MODE, VALID_API_MODES, settings.apiMode),
+    reasoningEffort: pickValidEnv(process.env.AI_REASONING_EFFORT, VALID_REASONING_EFFORTS, settings.reasoningEffort),
+  };
 }
 
 function mergeSignal(signal?: AbortSignal, timeoutMs?: number): AbortSignal | undefined {
@@ -145,81 +113,27 @@ function mergeSignal(signal?: AbortSignal, timeoutMs?: number): AbortSignal | un
   return signal ?? timeoutSig;
 }
 
-async function fetchJsonServer(
+function fetchJsonServer(
   url: string,
   init: RequestInit,
   signal: AbortSignal | undefined,
   abortMessage: string,
-  kind: "responses" | "chat" | "anthropic" | "models",
+  kind: AIRequestKind,
 ): Promise<unknown> {
-  const startedAt = Date.now();
-  let res: Response;
-  try {
-    res = await fetch(url, { ...init, signal });
-  } catch (err) {
-    if (signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
-      recordAILog("error", "http_abort", { kind, url, elapsedMs: Date.now() - startedAt });
-      throw new Error(abortMessage);
-    }
-    const cause = (err as { cause?: unknown })?.cause;
-    const causeMsg = cause instanceof Error ? cause.message : cause ? String(cause) : "";
-    const detail = err instanceof Error ? err.message : String(err);
-    recordAILog("error", "http_network_error", {
-      kind,
-      url,
-      elapsedMs: Date.now() - startedAt,
-      error: causeMsg ? `${detail} (${causeMsg})` : detail,
-    });
-    throw new Error(causeMsg ? `${detail} (${causeMsg})` : detail);
-  }
-
-  const contentType = res.headers.get("content-type") ?? "";
-  const rawText = await res.text().catch(() => "");
-
-  if (!res.ok) {
-    const detail = rawText.replace(/\s+/g, " ").slice(0, 200);
-    recordAILog("error", "http_error", {
-      kind,
-      url,
-      status: res.status,
-      contentType,
-      elapsedMs: Date.now() - startedAt,
-      bodyPreview: detail,
-    });
-    const err = new Error(detail.slice(0, 140) || `HTTP ${res.status}`) as Error & { status?: number };
-    err.status = res.status;
-    throw err;
-  }
-
-  try {
-    const payload = parseApiResponseBody(rawText, kind);
-    const meta = extractResponseMeta(payload);
-    recordAILog("info", "http_ok", {
-      kind,
-      url,
-      status: res.status,
-      contentType,
-      bytes: rawText.length,
-      elapsedMs: Date.now() - startedAt,
-      topKeys: meta.topKeys,
-      finishReason: meta.finishReason || undefined,
-    });
-    return payload;
-  } catch (err) {
-    recordAILog("error", "http_body_parse_error", {
-      kind,
-      url,
-      status: res.status,
-      contentType,
-      bytes: rawText.length,
-      rawPreview: previewSnippet(rawText),
-      error: err instanceof Error ? err.message : String(err),
-    });
-    throw err;
-  }
+  return fetchApiJson(url, { ...init, signal }, kind, {
+    recordLog: recordAILog,
+    formatNetworkError: (err, aborted) => {
+      if (aborted) return new Error(abortMessage);
+      const cause = (err as { cause?: unknown })?.cause;
+      const causeMsg = cause instanceof Error ? cause.message : cause ? String(cause) : "";
+      const detail = err instanceof Error ? err.message : String(err);
+      return new Error(causeMsg ? `${detail} (${causeMsg})` : detail);
+    },
+    formatHttpError: (detail) => new Error(detail),
+  });
 }
 
-async function requestWithFallback(
+function requestWithFallback(
   ai: ResolvedAI,
   systemPrompt: string,
   userPrompt: string,
@@ -227,89 +141,25 @@ async function requestWithFallback(
   signal?: AbortSignal,
   expectJson = false,
 ): Promise<{ text: string; finishReason: string }> {
-  if (!ai.apiKey) {
-    throw new Error("尚未配置 AI API Key，请在客户端设置并开启同步，或配置环境变量 AI_API_KEY");
-  }
-
-  let lastMeta: { topKeys: string[]; finishReason: string } = { topKeys: [], finishReason: "" };
-
-  const text = await runProtocolFallback({
+  return executeAIRequest({
     apiBase: ai.apiBase,
+    apiKey: ai.apiKey,
+    model: ai.model,
     apiMode: ai.apiMode,
     reasoningEffort: ai.reasoningEffort,
-    expectJson,
+    systemPrompt,
+    userPrompt,
+    maxTokens,
     signal,
-    onLog: (event, detail) => recordAILog("info", event, detail),
-    callAnthropic: async () => {
-      const url = `${normalizeBase(ai.apiBase)}/messages`;
-      const body = buildAnthropicRequestBody({
-        model: ai.model,
-        systemPrompt,
-        userPrompt,
-        reasoningEffort: ai.reasoningEffort,
-        maxTokens,
-      });
-      const payload = await fetchJsonServer(
-        url,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-api-key": ai.apiKey,
-            "anthropic-version": "2023-06-01",
-          },
-          body: JSON.stringify(body),
-        },
-        signal,
-        "已取消请求",
-        "anthropic",
-      );
-      lastMeta = extractResponseMeta(payload);
-      return extractAnthropicText(payload);
+    expectJson,
+    missingKeyMessage: "尚未配置 AI API Key，请在客户端设置并开启同步，或配置环境变量 AI_API_KEY",
+    resolveEndpointUrl: (apiBase, kind) => {
+      const base = normalizeBase(apiBase);
+      return kind === "responses" ? `${base}/responses` : `${base}/chat/completions`;
     },
-    callEndpoint: async (kind, omitReasoningEffort, omitResponseFormat) => {
-      const base = normalizeBase(ai.apiBase);
-      const url = kind === "responses" ? `${base}/responses` : `${base}/chat/completions`;
-      const body = buildEndpointRequestBody({
-        kind,
-        model: ai.model,
-        systemPrompt,
-        userPrompt,
-        reasoningEffort: ai.reasoningEffort,
-        maxTokens,
-        omitReasoningEffort,
-        expectJson,
-        omitResponseFormat,
-      });
-      const payload = await fetchJsonServer(
-        url,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${ai.apiKey}`,
-          },
-          body: JSON.stringify(body),
-        },
-        signal,
-        "已取消请求",
-        kind,
-      );
-      lastMeta = extractResponseMeta(payload);
-      const extracted = kind === "responses" ? extractResponsesText(payload) : extractChatText(payload);
-      if (!extracted.trim()) {
-        recordAILog("error", "empty_extracted_text", {
-          kind,
-          topKeys: lastMeta.topKeys,
-          finishReason: lastMeta.finishReason,
-          payloadPreview: previewSnippet(JSON.stringify(payload)),
-        });
-      }
-      return extracted;
-    },
+    recordLog: recordAILog,
+    fetchJson: (url, init, kind) => fetchJsonServer(url, init, signal, "已取消请求", kind),
   });
-
-  return { text, finishReason: lastMeta.finishReason };
 }
 
 function shanghaiToday(): string {
@@ -408,56 +258,21 @@ export async function generatePassageWithOptions(
     true,
   );
 
-  let raw: unknown;
-  try {
-    raw = extractJsonObject(content);
-  } catch (err) {
-    recordAILog("error", "json_extract_failed", {
-      base: normalizeBase(ai.apiBase),
-      model: ai.model,
-      finishReason: finishReason || undefined,
-      contentLen: content.length,
-      preview: previewSnippet(content, 400, 300),
-      error: err instanceof Error ? err.message : String(err),
-    });
-    if (/length|max_tokens|incomplete/i.test(finishReason)) {
-      throw new Error(
-        `模型输出因长度限制被截断 (${finishReason}，共 ${content.length} 字符)，导致 JSON 不完整，请重试或换用支持更长输出的模型`,
-      );
-    }
-    throw err;
-  }
-
   const date = shanghaiToday();
-  try {
-    const passage = parseModelPassage(raw, `g-${date}-${crypto.randomUUID().slice(0, 8)}`, date);
-    recordAILog("info", "generate_parsed", {
-      id: passage.id,
-      titleEn: passage.titleEn,
-      paragraphs: passage.paragraphs.length,
-      groups: passage.groups.length,
-      vocab: passage.vocab.length,
-    });
-    return passage;
-  } catch (err) {
-    const rawKeys =
-      typeof raw === "object" && raw !== null && !Array.isArray(raw)
-        ? Object.keys(raw as Record<string, unknown>)
-        : [];
-    recordAILog("error", "passage_schema_invalid", {
-      base: normalizeBase(ai.apiBase),
-      model: ai.model,
-      rawKeys,
-      error: err instanceof Error ? err.message : String(err),
-      preview: previewSnippet(JSON.stringify(raw), 400, 200),
-    });
-    throw err;
-  }
+  return parseGeneratedPassage({
+    content,
+    finishReason,
+    id: `g-${date}-${crypto.randomUUID().slice(0, 8)}`,
+    date,
+    apiBase: ai.apiBase,
+    model: ai.model,
+    recordLog: recordAILog,
+  });
 }
 
 export async function generateRandomPassage(settings: Settings, existingPassages: Passage[]): Promise<Passage> {
-  const recentTitles = new Set(existingPassages.slice(0, 10).map((p) => p.titleEn.toLowerCase()));
-  const candidates = TOPICS.filter((t) => ![...recentTitles].some((rt) => rt.includes(t.split(" ")[0])));
+  const recentTitles = existingPassages.slice(0, 10).map((p) => p.titleEn.toLowerCase());
+  const candidates = TOPICS.filter((t) => !recentTitles.some((rt) => rt.includes(t.split(" ")[0])));
   const topic = pickRandom(candidates.length > 0 ? candidates : TOPICS);
   const difficulty = pickRandom(DIFFICULTIES);
 

@@ -16,11 +16,20 @@ struct GenerateSheet: View {
     }
 
     var body: some View {
+        let route = CloudSyncService.resolveAIRoute(config: store.cloudConfig, settings: store.doc.settings)
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     if store.isGenerating {
                         generatingBanner
+                    } else if let blocked = route.blockedReason {
+                        Text(blocked)
+                            .font(.subheadline)
+                            .foregroundStyle(Theme.danger)
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Theme.dangerSoft)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
                     } else if let err = store.generateError {
                         Text(err)
                             .font(.subheadline)
@@ -112,15 +121,16 @@ struct GenerateSheet: View {
                             )
                             store.startBackgroundGeneration(options: options)
                         } label: {
-                            Label("生成新文章", systemImage: "sparkles")
+                            Label(route.viaCloud ? "云端生成新文章" : "本地直连生成", systemImage: "sparkles")
                                 .font(.headline)
                                 .foregroundStyle(.white)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 13)
-                                .background(Theme.primary)
+                                .background(route.blockedReason != nil ? Theme.border : Theme.primary)
                                 .clipShape(RoundedRectangle(cornerRadius: 12))
                         }
                         .buttonStyle(.plain)
+                        .disabled(route.blockedReason != nil)
                     }
                 }
                 .padding(16)

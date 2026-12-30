@@ -226,3 +226,108 @@ struct VocabDetailSheet: View {
         }
     }
 }
+
+// MARK: - Shared KPI Card & Error Tag Strip
+
+struct MetricKPICard: View {
+    let title: String
+    let value: String
+    let accent: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(Theme.inkMuted)
+            Text(value)
+                .font(.title3.bold().monospacedDigit())
+                .foregroundStyle(accent)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .cardStyle(padding: 12)
+    }
+}
+
+struct ErrorTagPickerStrip: View {
+    let selectedTag: ErrorTag?
+    var prefix: String? = nil
+    var showBorder: Bool = false
+    let onToggle: (ErrorTag) -> Void
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                if let prefix {
+                    Text(prefix)
+                        .font(.caption)
+                        .foregroundStyle(Theme.inkMuted)
+                }
+                ForEach(ErrorTag.allCases, id: \.self) { tag in
+                    let selected = selectedTag == tag
+                    Button {
+                        onToggle(tag)
+                    } label: {
+                        Text(Instructions.errorTagMeta(tag).label)
+                            .font((showBorder ? Font.caption : Font.caption2).weight(.medium))
+                            .foregroundStyle(selected ? .white : Theme.inkSecondary)
+                            .padding(.horizontal, showBorder ? 9 : 8)
+                            .padding(.vertical, 4)
+                            .background(selected ? Theme.danger : Theme.surfaceMuted)
+                            .clipShape(Capsule())
+                            .overlay(
+                                Group {
+                                    if showBorder {
+                                        Capsule().stroke(selected ? Theme.danger : Theme.border, lineWidth: 1)
+                                    }
+                                }
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Flow Chip Layout (iOS 16+)
+
+struct FlowChipLayout: Layout {
+    var spacing: CGFloat = 8
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? 320
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x + size.width > maxWidth && x > 0 {
+                x = 0
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+        return CGSize(width: maxWidth, height: y + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x + size.width > bounds.maxX && x > bounds.minX {
+                x = bounds.minX
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+    }
+}

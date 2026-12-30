@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { grade, wordCount } from "../../web/src/core/grade.ts";
+import { wordCount } from "../../web/src/core/grade.ts";
 import { mergePassageTranslations, sanitizeProgressEntry } from "../../web/src/core/merge.ts";
 import { emptyDoc, parseDoc } from "../../web/src/core/parse.ts";
 import type { Doc, Passage } from "../../web/src/types/domain.ts";
@@ -30,28 +30,30 @@ function writeAtomicJson(targetPath: string, payload: unknown): void {
 }
 
 function hasOverLimitCompletionAnswer(passage: Passage): boolean {
-  for (const g of passage.groups) {
-    if (g.kind === "completion" && g.wordLimit != null) {
-      for (const q of g.questions) {
-        if (wordCount(q.answer) > g.wordLimit) return true;
-      }
-    }
-  }
-  return false;
+  return passage.groups.some(
+    (g) =>
+      g.kind === "completion" &&
+      g.wordLimit != null &&
+      g.questions.some((q) => wordCount(q.answer) > g.wordLimit!),
+  );
 }
 
-function stabilizeIncomingDoc(currentDoc: Doc, incomingDoc: Doc): Doc {
+function stabilizePassages(currentDoc: Doc, incomingDoc: Doc): Passage[] {
   const curPassageById = new Map(currentDoc.passages.map((p) => [p.id, p]));
-  const passages = incomingDoc.passages.map((p) => {
+  return incomingDoc.passages.map((p) => {
     const curP = curPassageById.get(p.id);
     if (!curP) return p;
-    const picked =
-      hasOverLimitCompletionAnswer(p) && !hasOverLimitCompletionAnswer(curP) ? curP : p;
+    const picked = hasOverLimitCompletionAnswer(p) && !hasOverLimitCompletionAnswer(curP) ? curP : p;
     const other = picked === curP ? p : curP;
     return mergePassageTranslations(picked, other);
   });
-  const passageById = new Map(passages.map((p) => [p.id, p]));
+}
 
+function stabilizeProgress(
+  currentDoc: Doc,
+  incomingDoc: Doc,
+  passageById: Map<string, Passage>,
+): Doc["progress"] {
   const progress = { ...incomingDoc.progress };
   for (const [passageId, curEntry] of Object.entries(currentDoc.progress)) {
     if (incomingDoc.deletedPassages[passageId] !== undefined) continue;
@@ -77,12 +79,14 @@ function stabilizeIncomingDoc(currentDoc: Doc, incomingDoc: Doc): Doc {
   for (const [passageId, entry] of Object.entries(progress)) {
     progress[passageId] = sanitizeProgressEntry(entry, passageById.get(passageId));
   }
+  return progress;
+}
 
-  return {
-    ...incomingDoc,
-    passages,
-    progress,
-  };
+function stabilizeIncomingDoc(currentDoc: Doc, incomingDoc: Doc): Doc {
+  const passages = stabilizePassages(currentDoc, incomingDoc);
+  const passageById = new Map(passages.map((p) => [p.id, p]));
+  const progress = stabilizeProgress(currentDoc, incomingDoc, passageById);
+  return { ...incomingDoc, passages, progress };
 }
 
 export class CloudStore {
@@ -160,6 +164,17 @@ export class CloudStore {
     return run;
   }
 
+  private commitState(nextState: Omit<CloudState, "revision" | "updatedAt">): CloudState {
+    const next: CloudState = {
+      ...nextState,
+      revision: this.state.revision + 1,
+      updatedAt: Date.now(),
+    };
+    this.state = next;
+    this.persist(next);
+    return next;
+  }
+
   async applySync(input: SyncPushInput): Promise<SyncPushResult> {
     return this.runExclusive(() => {
       if (!input.force && input.baseRevision !== this.state.revision) {
@@ -168,16 +183,7 @@ export class CloudStore {
 
       const parsedDoc = parseDoc(input.doc);
       const nextDoc = input.force ? parsedDoc : stabilizeIncomingDoc(this.state.doc, parsedDoc);
-
-      const next: CloudState = {
-        ...this.state,
-        revision: this.state.revision + 1,
-        updatedAt: Date.now(),
-        doc: nextDoc,
-      };
-      this.state = next;
-      this.persist(next);
-      return { ok: true, state: next };
+      return { ok: true, state: this.commitState({ ...this.state, doc: nextDoc }) };
     });
   }
 
@@ -186,14 +192,26 @@ export class CloudStore {
   ): Promise<CloudState> {
     return this.runExclusive(async () => {
       const updated = await mutator(this.state);
-      const next: CloudState = {
-        ...updated,
-        revision: this.state.revision + 1,
-        updatedAt: Date.now(),
+      return this.commitState(updated);
+    });
+  }
+
+  async upsertPassage(
+    passage: Passage,
+    extra?: Partial<Pick<CloudState, "lastAutoPushDate">>,
+  ): Promise<CloudState> {
+    return this.mutateState((cur) => {
+      const nextDeleted = { ...cur.doc.deletedPassages };
+      delete nextDeleted[passage.id];
+      return {
+        ...cur,
+        ...extra,
+        doc: {
+          ...cur.doc,
+          passages: [passage, ...cur.doc.passages.filter((p) => p.id !== passage.id)],
+          deletedPassages: nextDeleted,
+        },
       };
-      this.state = next;
-      this.persist(next);
-      return next;
     });
   }
 }

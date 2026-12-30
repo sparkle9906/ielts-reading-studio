@@ -124,12 +124,9 @@ export function ReviewPage({
       e.preventDefault();
       const forward = e.key === "ArrowRight" || e.key === "]";
       const curIdx = activeQ != null ? visibleNavRows.findIndex((r) => r.question.number === activeQ) : -1;
-      const nextIdx =
-        curIdx < 0
-          ? forward
-            ? 0
-            : visibleNavRows.length - 1
-          : Math.max(0, Math.min(visibleNavRows.length - 1, curIdx + (forward ? 1 : -1)));
+      let nextIdx: number;
+      if (curIdx < 0) nextIdx = forward ? 0 : visibleNavRows.length - 1;
+      else nextIdx = Math.max(0, Math.min(visibleNavRows.length - 1, curIdx + (forward ? 1 : -1)));
       const nextRow = visibleNavRows[nextIdx];
       if (nextRow) {
         locateQuestion(
@@ -177,6 +174,32 @@ export function ReviewPage({
       questionNumber: qNum,
       tag: existing === tag ? null : tag,
     });
+  }
+
+  function renderTabBody() {
+    if (!currentAttempt) return null;
+    if (tab === "vocab") {
+      return (
+        <ReviewVocabTab
+          vocab={passage.vocab}
+          vocabSrs={doc.vocabSrs}
+          onToggleStar={(word) => dispatch({ type: "toggleStarVocab", word })}
+          onPracticeVocab={onPracticeVocab}
+        />
+      );
+    }
+    if (tab === "patterns") return <ReviewPatternsTab patterns={passage.patterns} />;
+    return (
+      <ReviewQuestionsTab
+        rows={rows}
+        currentAttempt={currentAttempt}
+        onlyWrong={onlyWrong}
+        activeQ={activeQ}
+        onSetOnlyWrong={setOnlyWrong}
+        onLocateQuestion={locateQuestion}
+        onTagToggle={handleTagToggle}
+      />
+    );
   }
 
   return (
@@ -287,28 +310,7 @@ export function ReviewPage({
               </button>
             </div>
 
-            <div className={styles.tabBody}>
-              {tab === "questions" ? (
-                <ReviewQuestionsTab
-                  rows={rows}
-                  currentAttempt={currentAttempt}
-                  onlyWrong={onlyWrong}
-                  activeQ={activeQ}
-                  onSetOnlyWrong={setOnlyWrong}
-                  onLocateQuestion={locateQuestion}
-                  onTagToggle={handleTagToggle}
-                />
-              ) : tab === "vocab" ? (
-                <ReviewVocabTab
-                  vocab={passage.vocab}
-                  vocabSrs={doc.vocabSrs}
-                  onToggleStar={(word) => dispatch({ type: "toggleStarVocab", word })}
-                  onPracticeVocab={onPracticeVocab}
-                />
-              ) : (
-                <ReviewPatternsTab patterns={passage.patterns} />
-              )}
-            </div>
+            <div className={styles.tabBody}>{renderTabBody()}</div>
           </div>
         }
       />

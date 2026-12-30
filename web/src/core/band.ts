@@ -70,6 +70,52 @@ export function estimateBand(ratio: number): number {
   return 4.0;
 }
 
+function collectLatestAttemptStats(
+  passage: Passage,
+  latest: PassageProgress["attempts"][number],
+  kindMap: Map<QuestionKind, { correct: number; total: number }>,
+  tagMap: Map<ErrorTag, number>,
+  wrongItems: WrongQuestionItem[],
+): { questions: number; correct: number; untagged: number } {
+  let questions = 0;
+  let correct = 0;
+  let untagged = 0;
+
+  for (const group of passage.groups) {
+    const bucket = kindMap.get(group.kind) ?? { correct: 0, total: 0 };
+    for (const question of group.questions) {
+      const given = latest.answers[question.number] ?? "";
+      bucket.total += 1;
+      questions += 1;
+      if (isAnswerCorrect(question, group, given)) {
+        bucket.correct += 1;
+        correct += 1;
+        continue;
+      }
+      const tag = latest.errorTags[question.number];
+      if (tag) tagMap.set(tag, (tagMap.get(tag) ?? 0) + 1);
+      else untagged += 1;
+      wrongItems.push({
+        passageId: passage.id,
+        passageTitleEn: passage.titleEn,
+        passageTitleZh: passage.titleZh,
+        attemptId: latest.id,
+        questionNumber: question.number,
+        kind: group.kind,
+        stemEn: question.stemEn,
+        stemZh: question.stemZh,
+        userAnswer: given,
+        correctAnswer: question.answer,
+        locateParagraph: question.locateParagraph,
+        errorTag: tag,
+      });
+    }
+    kindMap.set(group.kind, bucket);
+  }
+
+  return { questions, correct, untagged };
+}
+
 export function computeAnalytics(
   passages: Passage[],
   progress: Record<string, PassageProgress>,
@@ -86,8 +132,7 @@ export function computeAnalytics(
   let untaggedWrongCount = 0;
 
   for (const passage of passages) {
-    const entry = progress[passage.id];
-    const attempts = entry?.attempts ?? [];
+    const attempts = progress[passage.id]?.attempts ?? [];
     if (attempts.length === 0) continue;
 
     completedPassages += 1;
@@ -106,42 +151,16 @@ export function computeAnalytics(
       });
     }
 
-    const latest = attempts[attempts.length - 1];
-    for (const group of passage.groups) {
-      const bucket = kindMap.get(group.kind) ?? { correct: 0, total: 0 };
-      for (const question of group.questions) {
-        const given = latest.answers[question.number] ?? "";
-        const right = isAnswerCorrect(question, group, given);
-        bucket.total += 1;
-        totalQuestions += 1;
-        if (right) {
-          bucket.correct += 1;
-          totalCorrect += 1;
-        } else {
-          const tag = latest.errorTags[question.number];
-          if (tag) {
-            tagMap.set(tag, (tagMap.get(tag) ?? 0) + 1);
-          } else {
-            untaggedWrongCount += 1;
-          }
-          wrongItems.push({
-            passageId: passage.id,
-            passageTitleEn: passage.titleEn,
-            passageTitleZh: passage.titleZh,
-            attemptId: latest.id,
-            questionNumber: question.number,
-            kind: group.kind,
-            stemEn: question.stemEn,
-            stemZh: question.stemZh,
-            userAnswer: given,
-            correctAnswer: question.answer,
-            locateParagraph: question.locateParagraph,
-            errorTag: tag,
-          });
-        }
-      }
-      kindMap.set(group.kind, bucket);
-    }
+    const latestStats = collectLatestAttemptStats(
+      passage,
+      attempts[attempts.length - 1]!,
+      kindMap,
+      tagMap,
+      wrongItems,
+    );
+    totalQuestions += latestStats.questions;
+    totalCorrect += latestStats.correct;
+    untaggedWrongCount += latestStats.untagged;
   }
 
   const kindStats: KindStat[] = [...kindMap.entries()]

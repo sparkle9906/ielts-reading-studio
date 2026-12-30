@@ -4,12 +4,14 @@ import {
   buildEndpointRequestBody,
   buildGenerateUserPrompt,
   cleanModelIds,
+  createAILogger,
   extractChatText,
   extractJsonObject,
   extractModelIdsFromPayload,
   isAnthropicBase,
   normalizeBase,
   parseApiResponseBody,
+  previewSnippet,
   runProtocolFallback,
   sanitizeApiKey,
 } from "./aiShared.ts";
@@ -172,5 +174,37 @@ Here is the passage:
     });
     expect(fallbackResult).toBe("ok-secondary");
     expect(autoCalls).toEqual(["responses:omitJson=false", "responses:omitJson=true", "chat:omitJson=false"]);
+  });
+
+  it("caps logger entries via ring buffer, notifies subscribers, and builds preview snippets", () => {
+    const short = "  hello   world  ";
+    expect(previewSnippet(short, 20, 10)).toBe("hello world");
+
+    const long = `${"A".repeat(40)}middle-content${"Z".repeat(30)}`;
+    const snippet = previewSnippet(long, 10, 8);
+    expect(snippet).toBe(`${"A".repeat(10)} ... ${"Z".repeat(8)}`);
+
+    const logger = createAILogger("[Test]", 3);
+    let notifications = 0;
+    const unsubscribe = logger.subscribe(() => {
+      notifications += 1;
+    });
+
+    logger.record("info", "e1", { step: 1 });
+    logger.record("error", "e2", { step: 2 });
+    logger.record("info", "e3", { step: 3 });
+    logger.record("info", "e4", { step: 4 });
+
+    expect(notifications).toBe(4);
+    expect(logger.getLogs().map((e) => e.event)).toEqual(["e2", "e3", "e4"]);
+    expect(logger.getLogs()[0]?.level).toBe("error");
+
+    logger.clear();
+    expect(notifications).toBe(5);
+    expect(logger.getLogs()).toEqual([]);
+
+    unsubscribe();
+    logger.record("info", "e5", {});
+    expect(notifications).toBe(5);
   });
 });

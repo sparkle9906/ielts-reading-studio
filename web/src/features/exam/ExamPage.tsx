@@ -1,23 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import btnStyles from "../../components/Components.module.css";
-import {
-  ChevronLeftIcon,
-  ClockIcon,
-  EyeIcon,
-  EyeOffIcon,
-  HighlighterIcon,
-  PauseIcon,
-  PlayIcon,
-  TrashIcon,
-} from "../../components/Icons.tsx";
-import { Modal } from "../../components/Modal.tsx";
 import { SplitPane } from "../../components/SplitPane.tsx";
-import { formatTime, passageName, passageShort } from "../../core/format.ts";
+import { passageName } from "../../core/format.ts";
 import { useStore } from "../../store/useStore.ts";
 import type { ActiveAttempt, HighlightColor, Passage } from "../../types/domain.ts";
 import { ExamFooterBar } from "./ExamFooterBar.tsx";
+import { ExamModals } from "./ExamModals.tsx";
 import styles from "./ExamPage.module.css";
 import { ExamPassagePane } from "./ExamPassagePane.tsx";
+import { ExamTopBar } from "./ExamTopBar.tsx";
 import { QuestionGroupView } from "./QuestionGroupView.tsx";
 
 function LiveExam({
@@ -132,24 +123,20 @@ function LiveExam({
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) {
-        return;
-      }
-      if (e.key === "ArrowLeft" || e.key === "[") {
-        const idx = numbers.indexOf(current);
-        if (idx > 0) {
-          e.preventDefault();
-          jumpToQuestion(numbers[idx - 1]);
-        }
-      } else if (e.key === "ArrowRight" || e.key === "]") {
-        const idx = numbers.indexOf(current);
-        if (idx >= 0 && idx + 1 < numbers.length) {
-          e.preventDefault();
-          jumpToQuestion(numbers[idx + 1]);
-        }
-      } else if (e.key === "f" || e.key === "F") {
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) return;
+
+      if (e.key === "f" || e.key === "F") {
         e.preventDefault();
         handleToggleFlag(current);
+        return;
+      }
+      const idx = numbers.indexOf(current);
+      if ((e.key === "ArrowLeft" || e.key === "[") && idx > 0) {
+        e.preventDefault();
+        jumpToQuestion(numbers[idx - 1]);
+      } else if ((e.key === "ArrowRight" || e.key === "]") && idx >= 0 && idx + 1 < numbers.length) {
+        e.preventDefault();
+        jumpToQuestion(numbers[idx + 1]);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -189,116 +176,28 @@ function LiveExam({
   const overTime = elapsedSec > suggestedSec;
   const displaySec = countdown ? Math.max(0, suggestedSec - elapsedSec) : elapsedSec;
   const unanswered = numbers.filter((n) => !(answers[n] ?? "").trim());
-  const answeredCount = numbers.length - unanswered.length;
 
   return (
     <div className={styles.shell}>
-      <header className={styles.topBar}>
-        <div className={styles.topLeft}>
-          <button type="button" className={styles.backBtn} onClick={onBack}>
-            <ChevronLeftIcon size={16} />
-            题库
-          </button>
-          <button type="button" className={styles.abandonBtn} onClick={() => setAbandonOpen(true)}>
-            放弃本轮
-          </button>
-          <span className={styles.diffPill}>{passageShort(passage.difficulty)}</span>
-          <h2 className={styles.topTitle}>{passage.titleEn}</h2>
-        </div>
-
-        <div className={styles.topTools}>
-          <div className={styles.toolGroup} role="group" aria-label="荧光笔">
-            <button
-              type="button"
-              className={highlighter === null ? `${styles.toolBtn} ${styles.toolBtnActive}` : styles.toolBtn}
-              onClick={() => setHighlighter(null)}
-              title="关闭划词高亮"
-            >
-              <HighlighterIcon size={13} />
-              关闭
-            </button>
-            <button
-              type="button"
-              className={highlighter === "yellow" ? `${styles.toolBtn} ${styles.toolBtnActive}` : styles.toolBtn}
-              onClick={() => setHighlighter("yellow")}
-              title="黄色荧光笔"
-            >
-              <span className={styles.swatchYellow} />
-              黄标
-            </button>
-            <button
-              type="button"
-              className={highlighter === "cyan" ? `${styles.toolBtn} ${styles.toolBtnActive}` : styles.toolBtn}
-              onClick={() => setHighlighter("cyan")}
-              title="青色荧光笔"
-            >
-              <span className={styles.swatchCyan} />
-              青标
-            </button>
-            {highlights.length > 0 ? (
-              <button
-                type="button"
-                className={styles.toolBtn}
-                title="清空本文全部高亮"
-                onClick={() => dispatch({ type: "clearHighlights", passageId: passage.id })}
-              >
-                <TrashIcon size={13} />
-              </button>
-            ) : null}
-          </div>
-
-          <div className={styles.toolGroup} role="group" aria-label="文章字号">
-            {(
-              [
-                ["sm", "A-"],
-                ["md", "A"],
-                ["lg", "A+"],
-              ] as const
-            ).map(([sz, label]) => (
-              <button
-                key={sz}
-                type="button"
-                className={doc.settings.fontSize === sz ? `${styles.toolBtn} ${styles.toolBtnActive}` : styles.toolBtn}
-                onClick={() => dispatch({ type: "updateSettings", patch: { fontSize: sz } })}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-
-          <div className={overTime ? `${styles.timerBox} ${styles.timerOver}` : styles.timerBox}>
-            <ClockIcon size={14} />
-            {showTimer ? (
-              <button
-                type="button"
-                className="tabular"
-                title="点击切换正计时 / 倒计时"
-                onClick={() => setCountdown((c) => !c)}
-              >
-                {countdown ? `-${formatTime(displaySec)}` : formatTime(displaySec)}
-              </button>
-            ) : (
-              <span>已隐藏</span>
-            )}
-            <button
-              type="button"
-              className={styles.timerAction}
-              aria-label={paused ? "继续计时" : "暂停计时"}
-              onClick={() => setPaused((p) => !p)}
-            >
-              {paused ? <PlayIcon size={13} /> : <PauseIcon size={13} />}
-            </button>
-            <button
-              type="button"
-              className={styles.timerAction}
-              aria-label={showTimer ? "隐藏时间" : "显示时间"}
-              onClick={() => setShowTimer((s) => !s)}
-            >
-              {showTimer ? <EyeOffIcon size={13} /> : <EyeIcon size={13} />}
-            </button>
-          </div>
-        </div>
-      </header>
+      <ExamTopBar
+        passage={passage}
+        fontSize={doc.settings.fontSize}
+        highlightsCount={highlights.length}
+        highlighter={highlighter}
+        overTime={overTime}
+        showTimer={showTimer}
+        countdown={countdown}
+        displaySec={displaySec}
+        paused={paused}
+        onBack={onBack}
+        onAbandonClick={() => setAbandonOpen(true)}
+        onChangeHighlighter={setHighlighter}
+        onClearHighlights={() => dispatch({ type: "clearHighlights", passageId: passage.id })}
+        onChangeFontSize={(sz) => dispatch({ type: "updateSettings", patch: { fontSize: sz } })}
+        onToggleCountdown={() => setCountdown((c) => !c)}
+        onTogglePaused={() => setPaused((p) => !p)}
+        onToggleShowTimer={() => setShowTimer((s) => !s)}
+      />
 
       <SplitPane
         initialRatio={0.52}
@@ -342,64 +241,22 @@ function LiveExam({
         onSubmitClick={() => setSubmitOpen(true)}
       />
 
-      <Modal
-        open={submitOpen}
-        title="确认提交答卷"
-        onClose={() => setSubmitOpen(false)}
-        footer={
-          <>
-            <button type="button" className={btnStyles.btnSecondary} onClick={() => setSubmitOpen(false)}>
-              继续检查
-            </button>
-            <button type="button" className={btnStyles.btnPrimary} onClick={handleConfirmSubmit}>
-              确认交卷
-            </button>
-          </>
-        }
-      >
-        <p className={styles.modalSummary}>
-          当前已完成 <strong className="tabular">{answeredCount} / {numbers.length}</strong> 题，
-          用时 <strong className="tabular">{formatTime(elapsedSec)}</strong>。
-          {unanswered.length > 0 ? "以下题号尚未作答，点击可跳回补答：" : "全部题目均已填写，可以交卷查看精讲。"}
-        </p>
-        {unanswered.length > 0 ? (
-          <div className={styles.unansweredGrid}>
-            {unanswered.map((num) => (
-              <button
-                key={num}
-                type="button"
-                className={`${styles.qPill} tabular`}
-                onClick={() => {
-                  setSubmitOpen(false);
-                  jumpToQuestion(num);
-                }}
-              >
-                {num}
-              </button>
-            ))}
-          </div>
-        ) : null}
-      </Modal>
-
-      <Modal
-        open={abandonOpen}
-        title="放弃本轮作答？"
-        onClose={() => setAbandonOpen(false)}
-        footer={
-          <>
-            <button type="button" className={btnStyles.btnSecondary} onClick={() => setAbandonOpen(false)}>
-              继续作答
-            </button>
-            <button type="button" className={btnStyles.btnDanger} onClick={handleConfirmAbandon}>
-              确认放弃
-            </button>
-          </>
-        }
-      >
-        <p className={styles.modalSummary} style={{ marginBottom: 0 }}>
-          本轮未提交的作答与计时将被清除，不会计入历史成绩。
-        </p>
-      </Modal>
+      <ExamModals
+        submitOpen={submitOpen}
+        abandonOpen={abandonOpen}
+        answeredCount={numbers.length - unanswered.length}
+        totalCount={numbers.length}
+        elapsedSec={elapsedSec}
+        unanswered={unanswered}
+        onCloseSubmit={() => setSubmitOpen(false)}
+        onConfirmSubmit={handleConfirmSubmit}
+        onJumpUnanswered={(num) => {
+          setSubmitOpen(false);
+          jumpToQuestion(num);
+        }}
+        onCloseAbandon={() => setAbandonOpen(false)}
+        onConfirmAbandon={handleConfirmAbandon}
+      />
     </div>
   );
 }
@@ -420,7 +277,6 @@ export function ExamPage({
   const { doc, dispatch } = useStore();
   const entry = doc.progress[passage.id];
   const active = entry?.active;
-
   const hasCompleted = (entry?.attempts.length ?? 0) > 0;
 
   if (!active) {

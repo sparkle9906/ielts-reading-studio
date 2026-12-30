@@ -110,6 +110,8 @@ export type ReasoningEffort = "auto" | "none" | "low" | "medium" | "high";
 
 export type AIProvider = "gemini" | "openai" | "anthropic" | "custom";
 
+export type AIRouteMode = "auto" | "direct" | "cloud";
+
 export type AIProviderProfile = {
   apiBase: string;
   model: string;
@@ -134,6 +136,7 @@ export type Settings = {
   apiMode: ApiMode;
   reasoningEffort: ReasoningEffort;
   aiProvider?: AIProvider;
+  aiRoute?: AIRouteMode;
   providerProfiles?: Partial<Record<AIProvider, AIProviderProfile>>;
   fontSize: "sm" | "md" | "lg";
   showTimer: boolean;

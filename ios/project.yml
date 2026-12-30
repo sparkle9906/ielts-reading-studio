@@ -1,6 +1,11 @@
 name: IELTSReading
 options:
   bundleIdPrefix: com.brian
+  developmentLanguage: zh-Hans
+  knownRegions:
+    - zh-Hans
+    - Base
+    - en
   deploymentTarget:
     iOS: "18.0"
   xcodeVersion: "16.0"
@@ -32,6 +37,10 @@ targets:
     info:
       path: IELTSReading/Info.plist
       properties:
+        CFBundleDevelopmentRegion: zh-Hans
+        CFBundleLocalizations:
+          - zh-Hans
+          - en
         CFBundleDisplayName: 雅思阅读
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"

@@ -7,28 +7,30 @@ export type ScheduledPassageGenerator = (
   existingPassages: Passage[],
 ) => Promise<Passage>;
 
+function formatInTimezone(now: Date, tz: string): { dateStr: string; hhmm: string } {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: tz,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).formatToParts(now);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
+  const hour = get("hour") === "24" ? "00" : get("hour");
+  return {
+    dateStr: `${get("year")}-${get("month")}-${get("day")}`,
+    hhmm: `${hour}:${get("minute")}`,
+  };
+}
+
 function nowInTimezone(tz: string): { dateStr: string; hhmm: string } {
   const now = new Date();
-  let safeTz = tz || "Asia/Shanghai";
   try {
-    const parts = new Intl.DateTimeFormat("en-CA", {
-      timeZone: safeTz,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    }).formatToParts(now);
-    const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
-    const hour = get("hour") === "24" ? "00" : get("hour");
-    return {
-      dateStr: `${get("year")}-${get("month")}-${get("day")}`,
-      hhmm: `${hour}:${get("minute")}`,
-    };
+    return formatInTimezone(now, tz || "Asia/Shanghai");
   } catch {
-    safeTz = "Asia/Shanghai";
-    return nowInTimezone(safeTz);
+    return formatInTimezone(now, "Asia/Shanghai");
   }
 }
 
@@ -87,19 +89,7 @@ export class PushScheduler {
     try {
       const latest = this.store.getSnapshot();
       const passage = await this.generator(latest.doc.settings, latest.doc.passages);
-      await this.store.mutateState((cur) => {
-        const nextDeleted = { ...cur.doc.deletedPassages };
-        delete nextDeleted[passage.id];
-        return {
-          ...cur,
-          lastAutoPushDate: dateStr,
-          doc: {
-            ...cur.doc,
-            passages: [passage, ...cur.doc.passages.filter((p) => p.id !== passage.id)],
-            deletedPassages: nextDeleted,
-          },
-        };
-      });
+      await this.store.upsertPassage(passage, { lastAutoPushDate: dateStr });
       this.failCountToday = 0;
       this.nextRetryAtMs = 0;
       console.log(`[Scheduler] Daily passage generated and saved at ${dateStr} ${hhmm} (${passage.id})`);

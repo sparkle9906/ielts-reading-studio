@@ -24,6 +24,16 @@ export const ERROR_TAG_META: Record<
 
 export const ERROR_TAGS: ErrorTag[] = ["locate", "paraphrase", "vocab", "overinfer", "trap", "time"];
 
+export const QUESTION_KINDS: QuestionKind[] = [
+  "true-false",
+  "yes-no",
+  "headings",
+  "information",
+  "features",
+  "choice",
+  "completion",
+];
+
 function wordLimitText(limit: number | undefined): string {
   if (limit === 1) return "ONE WORD ONLY";
   if (limit === 2) return "NO MORE THAN TWO WORDS";

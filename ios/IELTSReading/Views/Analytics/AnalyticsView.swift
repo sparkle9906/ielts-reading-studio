@@ -1,12 +1,34 @@
 import Charts
 import SwiftUI
 
+private enum WrongTagFilter: Hashable {
+    case all
+    case untagged
+    case tag(ErrorTag)
+
+    var label: String {
+        switch self {
+        case .all: return "全部错因"
+        case .untagged: return "未归类"
+        case .tag(let errorTag): return Instructions.errorTagMeta(errorTag).label
+        }
+    }
+
+    func matches(_ itemTag: ErrorTag?) -> Bool {
+        switch self {
+        case .all: return true
+        case .untagged: return itemTag == nil
+        case .tag(let errorTag): return itemTag == errorTag
+        }
+    }
+}
+
 struct AnalyticsView: View {
     @Environment(DocStore.self) private var store
     @Environment(AppRouter.self) private var router
 
     @State private var wrongKindFilter: QuestionKind? = nil
-    @State private var wrongTagFilter: String = "all" // all | untagged | tag.rawValue
+    @State private var wrongTagFilter: WrongTagFilter = .all
 
     private var summary: AnalyticsSummary {
         BandAnalytics.computeAnalytics(passages: store.allPassages, progress: store.doc.progress)
@@ -15,12 +37,7 @@ struct AnalyticsView: View {
     private var filteredWrongItems: [WrongQuestionItem] {
         summary.wrongItems.filter { item in
             if let k = wrongKindFilter, item.kind != k { return false }
-            if wrongTagFilter == "untagged" {
-                return item.errorTag == nil
-            } else if wrongTagFilter != "all" {
-                return item.errorTag?.rawValue == wrongTagFilter
-            }
-            return true
+            return wrongTagFilter.matches(item.errorTag)
         }
     }
 
@@ -39,39 +56,22 @@ struct AnalyticsView: View {
             .background(Theme.canvas)
             .navigationTitle("成绩分析")
             .navigationBarTitleDisplayMode(.large)
-            .toolbar {
-                TopUtilityToolbar()
-            }
+            .toolbar { TopUtilityToolbar() }
         }
     }
 
     private var kpiSection: some View {
         LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-            kpiCard(title: "已完成篇数", value: "\(summary.completedPassages) / \(summary.totalPassages)", color: Theme.ink)
-            kpiCard(title: "估算 Band", value: Instructions.formatBand(summary.estimatedBand), color: Theme.primary)
-            kpiCard(title: "总体正确率", value: "\(summary.overallAccuracy)%", color: Theme.success)
-            kpiCard(title: "最新错题数", value: "\(summary.totalWrongCount)", color: Theme.danger)
+            MetricKPICard(title: "已完成篇数", value: "\(summary.completedPassages) / \(summary.totalPassages)", accent: Theme.ink)
+            MetricKPICard(title: "估算 Band", value: Instructions.formatBand(summary.estimatedBand), accent: Theme.primary)
+            MetricKPICard(title: "总体正确率", value: "\(summary.overallAccuracy)%", accent: Theme.success)
+            MetricKPICard(title: "最新错题数", value: "\(summary.totalWrongCount)", accent: Theme.danger)
         }
-    }
-
-    private func kpiCard(title: String, value: String, color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title)
-                .font(.caption)
-                .foregroundStyle(Theme.inkMuted)
-            Text(value)
-                .font(.title3.bold().monospacedDigit())
-                .foregroundStyle(color)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .cardStyle(padding: 12)
     }
 
     private var timelineChartSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("成绩走势")
-                .font(.headline)
-                .foregroundStyle(Theme.ink)
+            Text("成绩走势").font(.headline).foregroundStyle(Theme.ink)
 
             if summary.timeline.isEmpty {
                 Text("完成一篇阅读后将生成走势曲线")
@@ -80,18 +80,12 @@ struct AnalyticsView: View {
                     .padding(.vertical, 20)
             } else {
                 Chart(Array(summary.timeline.enumerated()), id: \.element.id) { idx, point in
-                    LineMark(
-                        x: .value("次序", idx + 1),
-                        y: .value("正确率", point.accuracy)
-                    )
-                    .foregroundStyle(Theme.primary)
-                    .interpolationMethod(.catmullRom)
+                    LineMark(x: .value("次序", idx + 1), y: .value("正确率", point.accuracy))
+                        .foregroundStyle(Theme.primary)
+                        .interpolationMethod(.catmullRom)
 
-                    PointMark(
-                        x: .value("次序", idx + 1),
-                        y: .value("正确率", point.accuracy)
-                    )
-                    .foregroundStyle(Theme.primary)
+                    PointMark(x: .value("次序", idx + 1), y: .value("正确率", point.accuracy))
+                        .foregroundStyle(Theme.primary)
                 }
                 .chartYScale(domain: 0...100)
                 .chartYAxis {
@@ -114,13 +108,10 @@ struct AnalyticsView: View {
     private var kindBreakdownSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("题型正确率")
-                    .font(.headline)
+                Text("题型正确率").font(.headline)
                 Spacer()
                 if let weakest = summary.kindStats.first, weakest.accuracy < 80 {
-                    Button {
-                        router.openGenerator(weakKind: weakest.kind)
-                    } label: {
+                    Button { router.openGenerator(weakKind: weakest.kind) } label: {
                         Label("AI 专项补弱", systemImage: "sparkles")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(Theme.primary)
@@ -147,8 +138,7 @@ struct AnalyticsView: View {
                     }
                     GeometryReader { geo in
                         ZStack(alignment: .leading) {
-                            RoundedRectangle(cornerRadius: 4)
-                                .fill(Theme.surfaceMuted)
+                            RoundedRectangle(cornerRadius: 4).fill(Theme.surfaceMuted)
                             RoundedRectangle(cornerRadius: 4)
                                 .fill(barColor)
                                 .frame(width: geo.size.width * CGFloat(stat.accuracy) / 100.0)
@@ -164,8 +154,7 @@ struct AnalyticsView: View {
     private var errorTagSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("错因分布")
-                    .font(.headline)
+                Text("错因分布").font(.headline)
                 Spacer()
                 if summary.untaggedWrongCount > 0 {
                     Text("未归类 \(summary.untaggedWrongCount) 题")
@@ -180,14 +169,13 @@ struct AnalyticsView: View {
                     .foregroundStyle(Theme.inkMuted)
             } else {
                 ForEach(summary.errorTagStats) { stat in
-                    let meta = Instructions.errorTagMeta(stat.tag)
-                    HStack {
-                        PillBadge(text: meta.label, foreground: Theme.danger, background: Theme.dangerSoft)
-                        Spacer()
-                        Text("\(stat.count) 题")
-                            .font(.subheadline.monospacedDigit().bold())
-                            .foregroundStyle(Theme.ink)
-                    }
+                    PillBadge(text: Instructions.errorTagMeta(stat.tag).label, foreground: Theme.danger, background: Theme.dangerSoft)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .overlay(alignment: .trailing) {
+                            Text("\(stat.count) 题")
+                                .font(.subheadline.monospacedDigit().bold())
+                                .foregroundStyle(Theme.ink)
+                        }
                 }
                 if let top = summary.errorTagStats.first {
                     let meta = Instructions.errorTagMeta(top.tag)
@@ -206,8 +194,7 @@ struct AnalyticsView: View {
 
     private var wrongBookSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("错题本 (\(filteredWrongItems.count))")
-                .font(.headline)
+            Text("错题本 (\(filteredWrongItems.count))").font(.headline)
 
             HStack(spacing: 8) {
                 Menu {
@@ -217,10 +204,8 @@ struct AnalyticsView: View {
                     }
                 } label: {
                     HStack(spacing: 4) {
-                        Text(wrongKindFilter.map { Instructions.kindLabel($0).zh } ?? "全部题型")
-                            .lineLimit(1)
-                        Image(systemName: "chevron.down")
-                            .font(.caption2)
+                        Text(wrongKindFilter.map { Instructions.kindLabel($0).zh } ?? "全部题型").lineLimit(1)
+                        Image(systemName: "chevron.down").font(.caption2)
                     }
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Theme.primary)
@@ -231,17 +216,15 @@ struct AnalyticsView: View {
                 }
 
                 Menu {
-                    Button("全部错因") { wrongTagFilter = "all" }
-                    Button("未归类") { wrongTagFilter = "untagged" }
+                    Button("全部错因") { wrongTagFilter = .all }
+                    Button("未归类") { wrongTagFilter = .untagged }
                     ForEach(ErrorTag.allCases, id: \.self) { tag in
-                        Button(Instructions.errorTagMeta(tag).label) { wrongTagFilter = tag.rawValue }
+                        Button(Instructions.errorTagMeta(tag).label) { wrongTagFilter = .tag(tag) }
                     }
                 } label: {
                     HStack(spacing: 4) {
-                        Text(wrongTagFilter == "all" ? "全部错因" : (wrongTagFilter == "untagged" ? "未归类" : (ErrorTag(rawValue: wrongTagFilter).map { Instructions.errorTagMeta($0).label } ?? "")))
-                            .lineLimit(1)
-                        Image(systemName: "chevron.down")
-                            .font(.caption2)
+                        Text(wrongTagFilter.label).lineLimit(1)
+                        Image(systemName: "chevron.down").font(.caption2)
                     }
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Theme.inkSecondary)
@@ -289,29 +272,13 @@ struct AnalyticsView: View {
                                 .foregroundStyle(Theme.success)
                         }
 
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                ForEach(ErrorTag.allCases, id: \.self) { tag in
-                                    let selected = item.errorTag == tag
-                                    Button {
-                                        store.setErrorTag(
-                                            passageId: item.passageId,
-                                            attemptId: item.attemptId,
-                                            questionNumber: item.questionNumber,
-                                            tag: selected ? nil : tag
-                                        )
-                                    } label: {
-                                        Text(Instructions.errorTagMeta(tag).label)
-                                            .font(.caption2.weight(.medium))
-                                            .foregroundStyle(selected ? .white : Theme.inkSecondary)
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 4)
-                                            .background(selected ? Theme.danger : Theme.surfaceMuted)
-                                            .clipShape(Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
+                        ErrorTagPickerStrip(selectedTag: item.errorTag) { tag in
+                            store.setErrorTag(
+                                passageId: item.passageId,
+                                attemptId: item.attemptId,
+                                questionNumber: item.questionNumber,
+                                tag: item.errorTag == tag ? nil : tag
+                            )
                         }
                     }
                     .padding(12)

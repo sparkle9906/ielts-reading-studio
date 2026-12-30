@@ -2,23 +2,15 @@ import { useState } from "react";
 import btnStyles from "../../components/Components.module.css";
 import { Modal } from "../../components/Modal.tsx";
 import { passageName } from "../../core/format.ts";
-import { KIND_LABELS } from "../../core/instructions.ts";
+import { KIND_LABELS, QUESTION_KINDS } from "../../core/instructions.ts";
 import type { GenerateOptions } from "../../services/aiClient.ts";
+import { resolveAIRoute } from "../../services/cloudSync.ts";
 import { useStore } from "../../store/useStore.ts";
 import type { Difficulty, QuestionKind } from "../../types/domain.ts";
 import styles from "./ModalForm.module.css";
 import type { GenerateJobState } from "./useGenerateJob.ts";
 
 const TOPIC_PRESETS = ["自然科学", "心理学与认知", "历史与考古", "城市与环境", "语言与文化", "科技发展"];
-const ALL_KINDS: QuestionKind[] = [
-  "true-false",
-  "yes-no",
-  "headings",
-  "information",
-  "features",
-  "choice",
-  "completion",
-];
 
 export function GenerateModal({
   open,
@@ -41,14 +33,16 @@ export function GenerateModal({
   onOpenSettings: () => void;
   onOpenExam: (id: string) => void;
 }) {
-  const { doc, dispatch } = useStore();
+  const { doc, cloudConfig, dispatch } = useStore();
   const [difficulty, setDifficulty] = useState<"auto" | Difficulty>("auto");
   const [topic, setTopic] = useState("");
   const [focusKinds, setFocusKinds] = useState<QuestionKind[]>(initialFocusKinds);
 
   const isRunning = job.status === "running";
   const draft = job.status === "done" ? job.draft : null;
-  const missingKey = !doc.settings.apiKey.trim();
+  const route = resolveAIRoute(cloudConfig, doc.settings);
+  const missingKey = !route.viaCloud && !doc.settings.apiKey.trim();
+  const blockedByCloud = Boolean(route.blockedReason);
 
   function toggleKind(kind: QuestionKind) {
     setFocusKinds((prev) =>
@@ -71,60 +65,63 @@ export function GenerateModal({
     onClose();
   }
 
+  function renderFooter() {
+    if (draft) {
+      return (
+        <>
+          <button type="button" className={btnStyles.btnSecondary} onClick={handleClose}>
+            稍后作答
+          </button>
+          <button
+            type="button"
+            className={btnStyles.btnPrimary}
+            onClick={() => {
+              const target = draft;
+              dispatch({ type: "beginGenerated", passage: target });
+              onReset();
+              onClose();
+              onOpenExam(target.id);
+            }}
+          >
+            立即开始作答
+          </button>
+        </>
+      );
+    }
+    if (isRunning) {
+      return (
+        <>
+          <button type="button" className={btnStyles.btnSecondary} onClick={onCancel}>
+            取消生成
+          </button>
+          <button type="button" className={btnStyles.btnPrimary} onClick={handleClose}>
+            后台运行 ({job.seconds}s)
+          </button>
+        </>
+      );
+    }
+    return (
+      <>
+        <button type="button" className={btnStyles.btnSecondary} onClick={handleClose}>
+          关闭
+        </button>
+        <button
+          type="button"
+          className={btnStyles.btnPrimary}
+          disabled={missingKey || blockedByCloud}
+          onClick={handleGenerate}
+        >
+          {route.viaCloud ? "云端生成" : "本地直连生成"}
+        </button>
+      </>
+    );
+  }
+
   return (
-    <Modal
-      open={open}
-      title="AI 定制出题"
-      onClose={handleClose}
-      footer={
-        draft ? (
-          <>
-            <button type="button" className={btnStyles.btnSecondary} onClick={handleClose}>
-              稍后作答
-            </button>
-            <button
-              type="button"
-              className={btnStyles.btnPrimary}
-              onClick={() => {
-                const target = draft;
-                dispatch({ type: "beginGenerated", passage: target });
-                onReset();
-                onClose();
-                onOpenExam(target.id);
-              }}
-            >
-              立即开始作答
-            </button>
-          </>
-        ) : isRunning ? (
-          <>
-            <button type="button" className={btnStyles.btnSecondary} onClick={onCancel}>
-              取消生成
-            </button>
-            <button type="button" className={btnStyles.btnPrimary} onClick={handleClose}>
-              后台运行 ({job.seconds}s)
-            </button>
-          </>
-        ) : (
-          <>
-            <button type="button" className={btnStyles.btnSecondary} onClick={handleClose}>
-              关闭
-            </button>
-            <button
-              type="button"
-              className={btnStyles.btnPrimary}
-              disabled={missingKey}
-              onClick={handleGenerate}
-            >
-              开始生成
-            </button>
-          </>
-        )
-      }
-    >
-      {missingKey ? (
+    <Modal open={open} title="AI 定制出题" onClose={handleClose} footer={renderFooter()}>
+      {missingKey || blockedByCloud ? (
         <div className={styles.alert}>
-          <span>当前未配置 API Key，无法调用模型出题。</span>
+          <span>{blockedByCloud ? route.blockedReason : "当前为本地直连且未配置 API Key，无法调用模型出题。"}</span>
           <button
             type="button"
             className={btnStyles.btnSecondary}
@@ -213,7 +210,7 @@ export function GenerateModal({
           <div className={styles.formGroup}>
             <span className={styles.label}>侧重题型（最多选 3 个，可不选）</span>
             <div className={styles.chipRow}>
-              {ALL_KINDS.map((kind) => (
+              {QUESTION_KINDS.map((kind) => (
                 <button
                   key={kind}
                   type="button"
